@@ -32,7 +32,8 @@ bot = commands.Bot(command_prefix=["kb.", "KB.", "kB.", "Kb."], intents=intents)
 async def setup_hook():
     await bot.load_extension("role_views")
     await bot.load_extension("customrole")
-    await bot.load_extension("customrole_request")  # <-- Thêm dòng này
+    await bot.load_extension("customrole_request")
+    await bot.load_extension("sticky")
     try:
         synced = await bot.tree.sync()
         print(f"✅ Đã đồng bộ {len(synced)} Slash Command(s) thành công!")
