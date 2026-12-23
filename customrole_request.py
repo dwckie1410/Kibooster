@@ -46,6 +46,36 @@ def generate_color_preview(hex1: str = None, hex2: str = None) -> discord.File:
 
 
 # ==============================================================================
+# VIEW CHỨA NÚT COPY NHANH (TRẢ VỀ TIN NHẮN ẨN DỄ COPY TRÊN ĐIỆN THOẠI)
+# ==============================================================================
+
+class CopyRequestView(discord.ui.View):
+    def __init__(self, name_val=None, c1=None, c2=None):
+        super().__init__(timeout=None)
+        self.name_val = name_val
+        self.c1 = c1
+        self.c2 = c2
+
+    @discord.ui.button(label="Copy nhanh", style=discord.ButtonStyle.secondary, emoji="📋")
+    async def btn_copy(self, interaction: discord.Interaction, button: discord.ui.Button):
+        lines = []
+        if self.name_val:
+            lines.append(f"`{self.name_val}`")
+        if self.c1:
+            lines.append(f"`#{self.c1}`")
+        if self.c2:
+            lines.append(f"`#{self.c2}`")
+
+        if not lines:
+            return await interaction.response.send_message(
+                "⚠️ Không có thông tin chữ hoặc mã màu để copy!",
+                ephemeral=True
+            )
+
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+# ==============================================================================
 # COG XỬ LÝ LỆNH /kb
 # ==============================================================================
 
@@ -142,17 +172,20 @@ class CustomRoleRequestCog(commands.Cog):
             file = generate_color_preview(c1, c2)
             embed.set_thumbnail(url="attachment://color_preview.png")
 
+        # Chỉ hiện nút Copy nhanh nếu có ít nhất 1 thông tin chữ hoặc mã màu
+        view = CopyRequestView(name_val, c1, c2) if (name_val or c1 or c2) else None
+
         # Báo riêng cho người dùng biết đã gửi thành công
         await interaction.response.send_message(
             "✅ Đã gửi yêu cầu chỉnh sửa role cá nhân hoá thành công!",
             ephemeral=True
         )
 
-        # Gửi Embed yêu cầu công khai ra kênh chat
+        # Gửi Embed yêu cầu công khai ra kênh chat kèm nút Copy nhanh
         if file:
-            await interaction.channel.send(embed=embed, file=file)
+            await interaction.channel.send(embed=embed, file=file, view=view)
         else:
-            await interaction.channel.send(embed=embed)
+            await interaction.channel.send(embed=embed, view=view)
 
 
 async def setup(bot):
