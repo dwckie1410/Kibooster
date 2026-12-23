@@ -30,14 +30,14 @@ bot = commands.Bot(command_prefix=["kb.", "KB.", "kB.", "Kb."], intents=intents)
 
 @bot.event
 async def setup_hook():
-    """Tải tất cả extension và đồng bộ Slash Commands (/) lên Discord."""
     await bot.load_extension("role_views")
     await bot.load_extension("customrole")
+    await bot.load_extension("customrole_request")  # <-- Thêm dòng này
     try:
         synced = await bot.tree.sync()
         print(f"✅ Đã đồng bộ {len(synced)} Slash Command(s) thành công!")
     except Exception as e:
-        print(f"⚠️ Lỗi khi đồng bộ Slash Command (Prefix kb. vẫn chạy bình thường): {e}")
+        print(f"⚠️ Lỗi khi đồng bộ Slash Command: {e}")
 
 @bot.event
 async def on_ready():
