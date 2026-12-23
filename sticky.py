@@ -50,9 +50,9 @@ class StickyAdminCog(commands.Cog):
         action="Chọn hành động: add, remove hoặc replace"
     )
     @app_commands.choices(action=[
-        app_commands.Choice(name="add - Thêm sticky msg", value="add"),
-        app_commands.Choice(name="remove - Xóa sticky msg", value="remove"),
-        app_commands.Choice(name="replace - Xóa cũ và thêm mới", value="replace"),
+        app_commands.Choice(name="add", value="add"),
+        app_commands.Choice(name="remove", value="remove"),
+        app_commands.Choice(name="replace", value="replace"),
     ])
     @app_commands.default_permissions(administrator=True)
     async def kbsticky(
