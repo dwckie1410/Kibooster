@@ -1,0 +1,201 @@
+import asyncio
+import discord
+from discord import app_commands
+from discord.ext import commands
+import database
+
+
+class StickyAdminCog(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.db = database.load_data()
+        self._ensure_db()
+        self.pending_channels = set()  # Chống spam xóa/gửi liên tục
+
+    def _ensure_db(self):
+        if not isinstance(self.db, dict):
+            self.db = {}
+        if "sticky_plain" not in self.db:
+            self.db["sticky_plain"] = {}
+
+    async def _delete_old_sticky(self, channel: discord.TextChannel, old_msg_id: str):
+        """Xóa tin nhắn sticky cũ nếu còn tồn tại."""
+        if not old_msg_id:
+            return
+        try:
+            old_msg = await channel.fetch_message(int(old_msg_id))
+            await old_msg.delete()
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def _send_sticky(self, channel: discord.TextChannel, data: dict):
+        """Xóa sticky cũ và gửi lại tin nhắn văn bản thường (không Embed)."""
+        await self._delete_old_sticky(channel, data.get("last_message_id"))
+        content = data.get("content", "")
+        if not content:
+            return
+        new_msg = await channel.send(content=content)
+        data["last_message_id"] = str(new_msg.id)
+        await asyncio.to_thread(database.save_data, self.db)
+
+    # --- LỆNH /kbsticky (CHỈ ADMIN) ---
+
+    @app_commands.command(
+        name="kbsticky",
+        description="[Admin] Quản lý Sticky Message văn bản thường bằng ID tin nhắn."
+    )
+    @app_commands.describe(
+        message_id="ID tin nhắn mẫu muốn lấy nội dung (vẫn nhập bất kỳ nếu chọn remove)",
+        channel_id="ID kênh cần đặt/xóa sticky",
+        action="Chọn hành động: add, remove hoặc replace"
+    )
+    @app_commands.choices(action=[
+        app_commands.Choice(name="add - Thêm sticky msg", value="add"),
+        app_commands.Choice(name="remove - Xóa sticky msg", value="remove"),
+        app_commands.Choice(name="replace - Xóa cũ và thêm mới", value="replace"),
+    ])
+    @app_commands.default_permissions(administrator=True)
+    async def kbsticky(
+        self,
+        interaction: discord.Interaction,
+        message_id: str,
+        channel_id: str,
+        action: app_commands.Choice[str]
+    ):
+        # Kiểm tra quyền Administrator phòng hờ
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message(
+                "❌ Bạn cần quyền **Administrator** để dùng lệnh này!",
+                ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        self._ensure_db()
+
+        # Kiểm tra ID kênh hợp lệ
+        if not channel_id.strip().isdigit():
+            return await interaction.followup.send(
+                "❌ **ID kênh** không hợp lệ! Vui lòng chỉ nhập số.",
+                ephemeral=True
+            )
+
+        target_channel = interaction.guild.get_channel(int(channel_id.strip()))
+        if not target_channel or not isinstance(target_channel, discord.TextChannel):
+            return await interaction.followup.send(
+                f"❌ Không tìm thấy kênh văn bản có ID `{channel_id}` trong server này!",
+                ephemeral=True
+            )
+
+        ch_key = str(target_channel.id)
+        act = action.value
+
+        # --- TRƯỜNG HỢP 1: REMOVE ---
+        if act == "remove":
+            if ch_key not in self.db["sticky_plain"]:
+                return await interaction.followup.send(
+                    f"⚠️ Kênh {target_channel.mention} hiện không có sticky msg nào!",
+                    ephemeral=True
+                )
+
+            old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
+            await self._delete_old_sticky(target_channel, old_id)
+            del self.db["sticky_plain"][ch_key]
+            await asyncio.to_thread(database.save_data, self.db)
+
+            return await interaction.followup.send(
+                f"🧹 Đã xóa sticky msg khỏi kênh {target_channel.mention}!",
+                ephemeral=True
+            )
+
+        # --- TRƯỜNG HỢP 2 & 3: ADD / REPLACE ---
+        if not message_id.strip().isdigit():
+            return await interaction.followup.send(
+                "❌ **ID tin nhắn** không hợp lệ! Vui lòng chỉ nhập số.",
+                ephemeral=True
+            )
+
+        # Tìm tin nhắn mẫu ở kênh hiện tại hoặc kênh đích
+        source_msg = None
+        for ch in {interaction.channel, target_channel}:
+            if ch:
+                try:
+                    source_msg = await ch.fetch_message(int(message_id.strip()))
+                    break
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+
+        if not source_msg:
+            return await interaction.followup.send(
+                f"❌ Không tìm thấy tin nhắn ID `{message_id}` (hãy đảm bảo tin nhắn nằm ở kênh bạn đang gõ lệnh hoặc ở {target_channel.mention}).",
+                ephemeral=True
+            )
+
+        if not source_msg.content or not source_msg.content.strip():
+            return await interaction.followup.send(
+                "❌ Tin nhắn mẫu này không có nội dung văn bản (chỉ có ảnh hoặc embed)!",
+                ephemeral=True
+            )
+
+        if act == "add":
+            if ch_key in self.db["sticky_plain"]:
+                return await interaction.followup.send(
+                    f"⚠️ Kênh {target_channel.mention} đã có sticky msg rồi! Hãy dùng **`replace`** để thay thế hoặc **`remove`** để xóa trước.",
+                    ephemeral=True
+                )
+
+            self.db["sticky_plain"][ch_key] = {
+                "guild_id": str(interaction.guild.id),
+                "content": source_msg.content,
+                "last_message_id": None
+            }
+            await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
+            return await interaction.followup.send(
+                f"✅ Đã **thêm** sticky msg ngay vào kênh {target_channel.mention}!",
+                ephemeral=True
+            )
+
+        elif act == "replace":
+            # Xóa sticky cũ nếu có
+            if ch_key in self.db["sticky_plain"]:
+                old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
+                await self._delete_old_sticky(target_channel, old_id)
+
+            self.db["sticky_plain"][ch_key] = {
+                "guild_id": str(interaction.guild.id),
+                "content": source_msg.content,
+                "last_message_id": None
+            }
+            await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
+            return await interaction.followup.send(
+                f"🔄 Đã **thay thế** sticky msg mới cho kênh {target_channel.mention}!",
+                ephemeral=True
+            )
+
+    # --- SỰ KIỆN TỰ ĐỘNG ĐẨY STICKY XUỐNG DƯỚI CÙNG ---
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.guild:
+            return
+
+        ch_key = str(message.channel.id)
+        if ch_key not in self.db.get("sticky_plain", {}):
+            return
+
+        if ch_key in self.pending_channels:
+            return
+
+        self.pending_channels.add(ch_key)
+        try:
+            # Chờ 3 giây để tránh spam xóa/gửi khi chat nhanh
+            await asyncio.sleep(3)
+            data = self.db.get("sticky_plain", {}).get(ch_key)
+            if data:
+                await self._send_sticky(message.channel, data)
+        finally:
+            self.pending_channels.discard(ch_key)
+
+
+async def setup(bot):
+    await bot.add_cog(StickyAdminCog(bot))
+    
