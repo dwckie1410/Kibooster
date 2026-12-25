@@ -1,390 +1,433 @@
 import asyncio
+import base64
+import io
+import re
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
+from discord.http import Route
+from PIL import Image, ImageDraw
 import database
 
+MAX_ICON_BYTES = 256 * 1024  # Giới hạn 256 KB của Discord Role Icon
 
-class CustomRole(commands.Cog):
+
+# ==============================================================================
+# HÀM HỖ TRỢ: MÃ MÀU, ẢNH PREVIEW, NÉN ICON & GỌI DISCORD REST API
+# ==============================================================================
+
+def clean_hex_color(raw: str):
+    """Tự động bỏ dấu #, khoảng trắng và kiểm tra mã Hex 6 ký tự."""
+    if not raw:
+        return None
+    cleaned = raw.strip().lstrip("#").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{6}", cleaned):
+        return cleaned.upper()
+    return None
+
+
+def generate_color_preview(hex1: str = None, hex2: str = None) -> discord.File:
+    """Vẽ ảnh minh họa ở góc Embed: 1 màu đơn sắc hoặc Gradient 2 màu."""
+    width, height = 200, 100
+    img = Image.new("RGB", (width, height))
+    draw = ImageDraw.Draw(img)
+
+    if hex1 and hex2:
+        rgb1 = tuple(int(hex1[i:i+2], 16) for i in (0, 2, 4))
+        rgb2 = tuple(int(hex2[i:i+2], 16) for i in (0, 2, 4))
+        for x in range(width):
+            r = int(rgb1[0] + (rgb2[0] - rgb1[0]) * x / width)
+            g = int(rgb1[1] + (rgb2[1] - rgb1[1]) * x / width)
+            b = int(rgb1[2] + (rgb2[2] - rgb1[2]) * x / width)
+            draw.line([(x, 0), (x, height)], fill=(r, g, b))
+    else:
+        single_hex = hex1 or hex2
+        rgb = tuple(int(single_hex[i:i+2], 16) for i in (0, 2, 4))
+        draw.rectangle([0, 0, width, height], fill=rgb)
+
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    buffer.seek(0)
+    return discord.File(buffer, filename="color_preview.png")
+
+
+def compress_role_icon(raw_bytes: bytes) -> tuple[bytes, str]:
+    """Tự động nén ảnh Role Icon xuống dưới 256 KB bằng Pillow."""
+    if len(raw_bytes) <= MAX_ICON_BYTES:
+        if raw_bytes.startswith(b"\x89PNG"):
+            return raw_bytes, "image/png"
+        if raw_bytes.startswith(b"\xff\xd8"):
+            return raw_bytes, "image/jpeg"
+        if raw_bytes.startswith(b"GIF"):
+            return raw_bytes, "image/gif"
+        return raw_bytes, "image/png"
+
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    for size in (256, 128, 96, 64):
+        resized = img.copy()
+        resized.thumbnail((size, size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG", optimize=True)
+        data = buf.getvalue()
+        if len(data) <= MAX_ICON_BYTES:
+            return data, "image/png"
+
+    buf = io.BytesIO()
+    img.thumbnail((64, 64), Image.Resampling.LANCZOS)
+    img.save(buf, format="WEBP", quality=80)
+    return buf.getvalue(), "image/webp"
+
+
+async def patch_role_full(
+    bot: discord.Client,
+    role: discord.Role,
+    name: str = None,
+    hex1: str = None,
+    hex2: str = None,
+    icon_bytes: bytes = None,
+    icon_mime: str = "image/png",
+    reason: str = "Duyệt Role cá nhân hoá"
+):
+    """Cập nhật đồng thời Tên, Màu (đơn/gradient) và Icon qua Discord REST API."""
+    payload = {}
+
+    if name:
+        payload["name"] = name
+
+    if hex1 or hex2:
+        c1 = int(hex1.lstrip("#"), 16) if hex1 else int(hex2.lstrip("#"), 16)
+        if hex1 and hex2:
+            c2 = int(hex2.lstrip("#"), 16)
+            payload["colors"] = {
+                "primary_color": c1,
+                "secondary_color": c2,
+                "tertiary_color": None
+            }
+        else:
+            payload["color"] = c1
+            payload["colors"] = {
+                "primary_color": c1,
+                "secondary_color": None,
+                "tertiary_color": None
+            }
+
+    if icon_bytes:
+        b64 = base64.b64encode(icon_bytes).decode("ascii")
+        payload["icon"] = f"data:{icon_mime};base64,{b64}"
+
+    if not payload:
+        return
+
+    route = Route(
+        "PATCH",
+        "/guilds/{guild_id}/roles/{role_id}",
+        guild_id=role.guild.id,
+        role_id=role.id
+    )
+    await bot.http.request(route, json=payload, reason=reason)
+
+
+# ==============================================================================
+# VIEW CHỨA NÚT "DUYỆT" (ADMIN/MOD) VÀ "COPY NHANH"
+# ==============================================================================
+
+class RoleRequestView(discord.ui.View):
+    def __init__(self, requester_id: int, name_val=None, c1=None, c2=None, icon_bytes: bytes = None):
+        super().__init__(timeout=None)
+        self.requester_id = requester_id
+        self.name_val = name_val
+        self.c1 = c1
+        self.c2 = c2
+        self.icon_bytes = icon_bytes
+
+        if not (name_val or c1 or c2):
+            self.remove_item(self.btn_copy)
+
+    @discord.ui.button(label="Duyệt", style=discord.ButtonStyle.success, emoji="✅")
+    async def btn_approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        perms = interaction.user.guild_permissions
+        if not (perms.manage_roles or perms.administrator):
+            return await interaction.response.send_message(
+                "❌ Chỉ **Admin/Mod** (quyền Manage Roles) mới có thể duyệt yêu cầu này!",
+                ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        guild_id = str(guild.id)
+
+        db = await asyncio.to_thread(database.load_data)
+        if not isinstance(db, dict):
+            db = {}
+        db.setdefault("links", {})
+        db.setdefault("booster_roles", {})
+        db.setdefault("boundary_roles", {})
+
+        guild_links = db["links"].setdefault(guild_id, {})
+        target_member = guild.get_member(self.requester_id)
+        if not target_member:
+            try:
+                target_member = await guild.fetch_member(self.requester_id)
+            except discord.NotFound:
+                return await interaction.followup.send(
+                    "❌ Không tìm thấy thành viên này trong server (có thể đã rời server)!",
+                    ephemeral=True
+                )
+
+        compressed_icon = None
+        icon_mime = "image/png"
+        if self.icon_bytes:
+            try:
+                compressed_icon, icon_mime = await asyncio.to_thread(compress_role_icon, self.icon_bytes)
+            except Exception as e:
+                return await interaction.followup.send(
+                    f"❌ Lỗi khi xử lý/nén ảnh icon: `{e}`",
+                    ephemeral=True
+                )
+
+        existing_role = None
+        for child_id_str, info in guild_links.items():
+            owner_id = info.get("user_id") if isinstance(info, dict) else str(info)
+            if str(owner_id) == str(self.requester_id) and str(child_id_str).isdigit():
+                r = guild.get_role(int(child_id_str))
+                if r:
+                    existing_role = r
+                    break
+
+        created_new = False
+        action_note = ""
+
+        try:
+            if existing_role:
+                await patch_role_full(
+                    interaction.client,
+                    existing_role,
+                    name=self.name_val,
+                    hex1=self.c1,
+                    hex2=self.c2,
+                    icon_bytes=compressed_icon,
+                    icon_mime=icon_mime,
+                    reason=f"Duyệt yêu cầu /kb bởi {interaction.user}"
+                )
+                target_role = existing_role
+                action_note = f"Đã cập nhật trực tiếp Role {target_role.mention}."
+            else:
+                new_name = self.name_val or f"Role của {target_member.display_name}"
+                target_role = await guild.create_role(
+                    name=new_name,
+                    reason=f"Tạo Role cá nhân hoá cho {target_member} (duyệt bởi {interaction.user})"
+                )
+                created_new = True
+
+                boundary_id = db.get("boundary_roles", {}).get(guild_id)
+                if boundary_id and str(boundary_id).isdigit():
+                    boundary_role = guild.get_role(int(boundary_id))
+                    if boundary_role:
+                        desired_pos = boundary_role.position + 1
+                        bot_top = guild.me.top_role.position - 1
+                        safe_pos = min(desired_pos, bot_top)
+                        if safe_pos > 0:
+                            await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
+
+                await patch_role_full(
+                    interaction.client,
+                    target_role,
+                    name=self.name_val,
+                    hex1=self.c1,
+                    hex2=self.c2,
+                    icon_bytes=compressed_icon,
+                    icon_mime=icon_mime,
+                    reason=f"Áp dụng cấu hình Role cá nhân hoá bởi {interaction.user}"
+                )
+
+                guild_links[str(target_role.id)] = {"user_id": str(self.requester_id)}
+                await asyncio.to_thread(database.save_data, db)
+
+                booster_id = db.get("booster_roles", {}).get(guild_id)
+                if booster_id and any(str(r.id) == str(booster_id) for r in target_member.roles):
+                    await target_member.add_roles(target_role, reason="Cấp Role Custom mới duyệt")
+                    action_note = f"Đã tạo mới, liên kết & cấp {target_role.mention} cho {target_member.mention}."
+                else:
+                    action_note = f"Đã tạo mới & liên kết {target_role.mention} (sẽ tự cấp khi {target_member.mention} có Role Booster)."
+
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "❌ Bot thiếu quyền **Manage Roles**, hoặc vị trí Role của Bot thấp hơn role cần chỉnh/role biên giới!",
+                ephemeral=True
+            )
+        except discord.HTTPException as e:
+            return await interaction.followup.send(
+                f"❌ Discord API từ chối (kiểm tra cấp Boost server cho Gradient/Icon): `{e}`",
+                ephemeral=True
+            )
+
+        button.disabled = True
+        button.label = f"Đã duyệt ({interaction.user.display_name})"
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+
+        status_title = "✨ Đã tạo & duyệt" if created_new else "✅ Đã duyệt cập nhật"
+        await interaction.followup.send(f"{status_title}: {action_note}", ephemeral=True)
+
+    @discord.ui.button(label="Copy nhanh", style=discord.ButtonStyle.secondary, emoji="📋")
+    async def btn_copy(self, interaction: discord.Interaction, button: discord.ui.Button):
+        lines = []
+        if self.name_val:
+            lines.append(f"`{self.name_val}`")
+        if self.c1:
+            lines.append(f"`#{self.c1}`")
+        if self.c2:
+            lines.append(f"`#{self.c2}`")
+
+        if not lines:
+            return await interaction.response.send_message(
+                "⚠️ Không có thông tin chữ hoặc mã màu để copy!",
+                ephemeral=True
+            )
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+# ==============================================================================
+# COG XỬ LÝ LỆNH /kb VÀ /kbbarrier
+# ==============================================================================
+
+class CustomRoleRequestCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db = database.load_data()
-        self._ensure_db_structure()
-        self.auto_check_loop.start()
 
-    def cog_unload(self):
-        self.auto_check_loop.cancel()
-
-    def _ensure_db_structure(self):
-        """Đảm bảo các key cơ bản luôn tồn tại trong Database."""
-        if not isinstance(self.db, dict):
-            self.db = {}
-        if "links" not in self.db:
-            self.db["links"] = {}
-        if "booster_roles" not in self.db:
-            self.db["booster_roles"] = {}
-
-    # --- ⚠️ TỰ ĐỘNG XỬ LÝ & BÁO LỖI LỆNH ---
-
-    @commands.Cog.listener()
-    async def on_command_error(self, ctx, error):
-        """Bắt lỗi khi sử dụng lệnh để phản hồi Embed ẩn thay vì im lặng."""
-        if isinstance(error, commands.MissingPermissions):
-            embed = discord.Embed(
-                title="❌ Thiếu Quyền Hạn",
-                description="Bạn cần có quyền **Manage Roles** để thực hiện lệnh này!",
-                color=discord.Color.red()
+    @app_commands.command(
+        name="kbbarrier",
+        description="[Admin] Thiết lập role biên giới (mốc xếp Role Custom mới tạo lên trên)."
+    )
+    @app_commands.describe(role="Role dùng làm mốc biên giới")
+    @app_commands.default_permissions(manage_roles=True)
+    async def set_boundary_role(self, interaction: discord.Interaction, role: discord.Role):
+        if not (interaction.user.guild_permissions.manage_roles or interaction.user.guild_permissions.administrator):
+            return await interaction.response.send_message(
+                "❌ Bạn cần quyền **Manage Roles** để dùng lệnh này!",
+                ephemeral=True
             )
-            await ctx.send(embed=embed, ephemeral=True)
-        elif isinstance(error, commands.BadArgument):
-            embed = discord.Embed(
-                title="❌ Tham Số Không Hợp Lệ",
-                description="Vui lòng kiểm tra lại ID/Mention của Role hoặc User!",
-                color=discord.Color.red()
-            )
-            await ctx.send(embed=embed, ephemeral=True)
-        elif isinstance(error, commands.MissingRequiredArgument):
-            embed = discord.Embed(
-                title="❌ Thiếu Tham Số",
-                description=f"Vui lòng nhập đầy đủ các tham số cho lệnh `{ctx.command.name}`!",
-                color=discord.Color.red()
-            )
-            await ctx.send(embed=embed, ephemeral=True)
 
-    # --- 🔄 VÒNG LẶP KIỂM TRA & ĐỒNG BỘ TỰ ĐỘNG (NGẦM) ---
+        await interaction.response.defer(ephemeral=True)
+        db = await asyncio.to_thread(database.load_data)
+        if not isinstance(db, dict):
+            db = {}
+        db.setdefault("boundary_roles", {})
+        db["boundary_roles"][str(interaction.guild.id)] = str(role.id)
 
-    @tasks.loop(minutes=1)
-    async def auto_check_loop(self):
-        """Vòng lặp ngầm chạy 1 phút/lần để quét và đồng bộ Role Custom toàn hệ thống."""
-        self.db = database.load_data()
-        links_db = self.db.get("links", {})
-        booster_db = self.db.get("booster_roles", {})
-
-        if not links_db:
-            return
-
-        for guild_id_str, links in links_db.items():
-            guild = self.bot.get_guild(int(guild_id_str))
-            if not guild:
-                continue
-
-            booster_role_id = booster_db.get(guild_id_str)
-            if not booster_role_id:
-                continue
-
-            booster_role_id = str(booster_role_id)
-
-            for child_id_str, info in links.items():
-                owner_user_id = info.get("user_id") if isinstance(info, dict) else str(info)
-                if not owner_user_id:
-                    continue
-
-                child_role = guild.get_role(int(child_id_str)) if str(child_id_str).isdigit() else None
-                if not child_role:
-                    continue
-
-                owner_member = guild.get_member(int(owner_user_id)) if str(owner_user_id).isdigit() else None
-                if not owner_member and str(owner_user_id).isdigit():
-                    try:
-                        owner_member = await guild.fetch_member(int(owner_user_id))
-                    except discord.NotFound:
-                        owner_member = None
-
-                if owner_member:
-                    owner_role_ids = {str(r.id) for r in owner_member.roles}
-
-                    if booster_role_id in owner_role_ids and child_id_str not in owner_role_ids:
-                        try:
-                            await owner_member.add_roles(child_role, reason="Auto-Loop: Phát hiện có Role Booster")
-                        except Exception as e:
-                            print(f"[AUTO-LOOP ERROR ADD] {e}")
-
-                    elif booster_role_id not in owner_role_ids and child_id_str in owner_role_ids:
-                        try:
-                            await owner_member.remove_roles(child_role, reason="Auto-Loop: Mất Role Booster")
-                        except Exception as e:
-                            print(f"[AUTO-LOOP ERROR REMOVE] {e}")
-
-                for member in child_role.members:
-                    if str(member.id) != owner_user_id:
-                        try:
-                            await member.remove_roles(child_role, reason="Auto-Loop: Gỡ role bị cấp sai người")
-                        except Exception as e:
-                            print(f"[AUTO-LOOP ERROR REVOKE] {e}")
-
-    @auto_check_loop.before_loop
-    async def before_check_loop(self):
-        await self.bot.wait_until_ready()
-
-    # --- 1. LỆNH LIÊN KẾT ROLE CUSTOM (EPHEMERAL) ---
-
-    @commands.hybrid_command(name="link", description="Liên kết Role Custom cho một User.")
-    @app_commands.describe(child_role="Role Custom cần cấp", member="Thành viên sở hữu role")
-    @commands.has_permissions(manage_roles=True)
-    async def link_roles(self, ctx, child_role: discord.Role, member: discord.Member):
-        self._ensure_db_structure()
-        guild_id = str(ctx.guild.id)
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
-
-        if not booster_role_id:
-            embed = discord.Embed(
-                title="⚠️ Chưa Thiết Lập Role Booster",
-                description="Server chưa thiết lập Role Booster chung!\nVui lòng dùng lệnh `/booster` hoặc `kb.booster` trước.",
-                color=discord.Color.gold()
-            )
-            return await ctx.send(embed=embed, ephemeral=True)
-
-        existing_link = self.db.get("links", {}).get(guild_id, {}).get(str(child_role.id))
-        if existing_link:
-            existing_user_id = existing_link.get("user_id") if isinstance(existing_link, dict) else str(existing_link)
-            existing_member = ctx.guild.get_member(int(existing_user_id)) if existing_user_id.isdigit() else None
-            existing_owner_text = existing_member.mention if existing_member else f"ID User: `{existing_user_id}`"
-
-            embed = discord.Embed(
-                title="❌ Role Đã Được Liên Kết Trước Đó",
-                description=(
-                    f"Role {child_role.mention} hiện tại đã được gán cho {existing_owner_text}!\n\n"
-                    f"💡 *Nếu muốn chuyển role này cho {member.mention}, hãy gõ lệnh hủy liên kết cũ trước:*\n"
-                    f"`/unlink {child_role.name}` hoặc `kb.unlink {child_role.mention}`"
-                ),
-                color=discord.Color.red()
-            )
-            return await ctx.send(embed=embed, ephemeral=True)
-
-        if guild_id not in self.db["links"]:
-            self.db["links"][guild_id] = {}
-
-        self.db["links"][guild_id][str(child_role.id)] = {
-            "user_id": str(member.id)
-        }
-        
-        try:
-            success = await asyncio.to_thread(database.save_data, self.db)
-        except Exception as e:
-            print(f"[SAVE ERROR] {e}")
-            success = False
-
+        success = await asyncio.to_thread(database.save_data, db)
         if success:
-            booster_role = ctx.guild.get_role(int(booster_role_id)) if str(booster_role_id).isdigit() else None
-            booster_text = booster_role.mention if booster_role else f"ID `{booster_role_id}`"
-            
-            user_role_ids = {str(r.id) for r in member.roles}
-            
-            if booster_role_id in user_role_ids:
-                try:
-                    await member.add_roles(child_role, reason="Cấp Role Custom khi thực hiện lệnh link")
-                    status_text = "✅ **Đã thêm role trực tiếp cho người dùng thành công!**"
-                except discord.Forbidden:
-                    status_text = "⚠️ *Lưu liên kết thành công nhưng Bot thiếu quyền hoặc vị trí Role của Bot thấp hơn Role Custom.*"
-                except Exception as e:
-                    status_text = f"❌ *Lưu thành công nhưng gặp lỗi khi add role: {e}*"
-            else:
-                status_text = "⏳ *Đã lưu liên kết. Người dùng chưa có Role Booster nên sẽ tự động nhận role khi Boost server.*"
-
-            embed = discord.Embed(
-                title="✅ Liên Kết Role Custom Thành Công",
-                color=discord.Color.green()
+            await interaction.followup.send(
+                f"✅ Đã đặt role biên giới là {role.mention}! Các Role Custom mới tạo khi bấm **Duyệt** sẽ được xếp ngay phía trên role này.",
+                ephemeral=True
             )
-            embed.add_field(name="🎭 Role Custom", value=f"{child_role.mention} (ID: `{child_role.id}`)", inline=False)
-            embed.add_field(name="👤 Chủ Sở Hữu", value=f"{member.mention} (ID: `{member.id}`)", inline=False)
-            embed.add_field(name="⚡ Yêu Cầu", value=f"Có Role Booster ({booster_text})", inline=False)
-            embed.add_field(name="📌 Trạng Thái Cấp Role", value=status_text, inline=False)
-            
-            await ctx.send(embed=embed, ephemeral=True)
         else:
-            embed = discord.Embed(
-                title="❌ Lỗi Hệ Thống",
-                description="Đã xảy ra lỗi khi lưu vào Database!",
-                color=discord.Color.red()
+            await interaction.followup.send("❌ Lỗi khi lưu dữ liệu vào Database!", ephemeral=True)
+
+    @app_commands.command(name="kb", description="Yêu cầu chỉnh sửa Role cá nhân hoá.")
+    @app_commands.describe(
+        ten="Tên role mới (bỏ qua nếu không đổi)",
+        mau_1="Mã màu 1, VD: FF5733 hoặc #FF5733 (bỏ qua nếu không đổi)",
+        mau_2="Mã màu 2, VD: 3498DB hoặc #3498DB (bỏ qua nếu không đổi)",
+        icon="Ảnh icon cho role (bỏ qua nếu không đổi)"
+    )
+    async def kb_request(
+        self,
+        interaction: discord.Interaction,
+        ten: str = None,
+        mau_1: str = None,
+        mau_2: str = None,
+        icon: discord.Attachment = None
+    ):
+        name_val = ten.strip() if ten else None
+
+        if not name_val and not mau_1 and not mau_2 and not icon:
+            return await interaction.response.send_message(
+                "⚠️ Bạn chưa chọn mục nào để thay đổi! Vui lòng bấm **Thêm** ít nhất 1 tùy chọn.",
+                ephemeral=True
             )
-            await ctx.send(embed=embed, ephemeral=True)
 
-    # --- 2. LỆNH HỦY LIÊN KẾT & GỠ ROLE (EPHEMERAL) ---
+        c1 = None
+        if mau_1:
+            c1 = clean_hex_color(mau_1)
+            if not c1:
+                return await interaction.response.send_message(
+                    f"❌ **Mã màu 1** (`{mau_1}`) không hợp lệ! Vui lòng nhập đúng mã Hex 6 ký tự (VD: `FF5733` hoặc `#FF5733`).",
+                    ephemeral=True
+                )
 
-    @commands.hybrid_command(name="unlink", description="Hủy liên kết của một Role Custom và gỡ khỏi người dùng.")
-    @app_commands.describe(child_role="Role Custom cần hủy liên kết")
-    @commands.has_permissions(manage_roles=True)
-    async def unlink_roles(self, ctx, child_role: discord.Role):
-        self._ensure_db_structure()
-        guild_id = str(ctx.guild.id)
-        if guild_id in self.db["links"] and str(child_role.id) in self.db["links"][guild_id]:
-            members_with_role = list(child_role.members)
-            removed_count = 0
+        c2 = None
+        if mau_2:
+            c2 = clean_hex_color(mau_2)
+            if not c2:
+                return await interaction.response.send_message(
+                    f"❌ **Mã màu 2** (`{mau_2}`) không hợp lệ! Vui lòng nhập đúng mã Hex 6 ký tự (VD: `3498DB` hoặc `#3498DB`).",
+                    ephemeral=True
+                )
 
-            for member in members_with_role:
-                try:
-                    await member.remove_roles(child_role, reason="Hủy liên kết bằng lệnh unlink")
-                    removed_count += 1
-                except Exception as e:
-                    print(f"[UNLINK ERROR REMOVE] {e}")
+        icon_bytes = None
+        if icon:
+            if not icon.content_type or not icon.content_type.startswith("image/"):
+                return await interaction.response.send_message(
+                    "❌ File đính kèm ở mục **icon** phải là hình ảnh (PNG, JPG, GIF, WEBP...)",
+                    ephemeral=True
+                )
+            icon_bytes = await icon.read()
 
-            del self.db["links"][guild_id][str(child_role.id)]
-            
-            try:
-                await asyncio.to_thread(database.save_data, self.db)
-            except Exception as e:
-                print(f"[SAVE ERROR] {e}")
-            
-            description_text = f"Đã gỡ bỏ cài đặt liên kết cho role {child_role.mention}."
-            if members_with_role:
-                description_text += f"\n🧹 **Đã gỡ role trực tiếp khỏi {removed_count}/{len(members_with_role)} người dùng đang giữ role này.**"
-            else:
-                description_text += "\nℹ️ *Không có người dùng nào đang giữ role này.*"
+        lines = []
+        if name_val:
+            lines.append(f"- Tên: `{name_val}`")
+        if c1:
+            lines.append(f"- Mã màu 1: #`{c1}`")
+        if c2:
+            lines.append(f"- Mã màu 2: #`{c2}`")
 
-            embed = discord.Embed(
-                title="✅ Hủy Liên Kết Thành Công",
-                description=description_text,
-                color=discord.Color.green()
-            )
-            await ctx.send(embed=embed, ephemeral=True)
-        else:
-            embed = discord.Embed(
-                title="❌ Lỗi Thực Thi",
-                description=f"Role {child_role.mention} chưa từng được thiết lập liên kết nào.",
-                color=discord.Color.red()
-            )
-            await ctx.send(embed=embed, ephemeral=True)
-
-    # --- 3. LỆNH KHÔI PHỤC ROLE THỦ CÔNG (EPHEMERAL) ---
-
-    @commands.hybrid_command(name="restore", description="Khôi phục thủ công lập tức mà không cần đợi vòng lặp ngầm.")
-    @app_commands.describe(member="Thành viên cần khôi phục (để trống nếu muốn quét toàn server)")
-    @commands.has_permissions(manage_roles=True)
-    async def restore_roles(self, ctx, member: discord.Member = None):
-        self._ensure_db_structure()
-        guild_id = str(ctx.guild.id)
-        guild_links = self.db["links"].get(guild_id, {})
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
-
-        if not booster_role_id or not guild_links:
-            embed = discord.Embed(
-                title="⚠️ Chưa Có Dữ Liệu",
-                description="Server chưa thiết lập Role Booster hoặc chưa có liên kết nào.",
-                color=discord.Color.gold()
-            )
-            return await ctx.send(embed=embed, ephemeral=True)
-
-        target_members = [member] if member else ctx.guild.members
-        restored_count = 0
-
-        for target in target_members:
-            user_id = str(target.id)
-            user_role_ids = {str(r.id) for r in target.roles}
-            to_add = []
-
-            if booster_role_id in user_role_ids:
-                for child_id_str, info in guild_links.items():
-                    owner_user_id = info.get("user_id") if isinstance(info, dict) else str(info)
-                    
-                    if owner_user_id == user_id and child_id_str not in user_role_ids:
-                        role_obj = ctx.guild.get_role(int(child_id_str)) if str(child_id_str).isdigit() else None
-                        if role_obj:
-                            to_add.append(role_obj)
-
-            if to_add:
-                try:
-                    await target.add_roles(*to_add, reason="Khôi phục role bằng restore")
-                    restored_count += len(to_add)
-                except discord.Forbidden:
-                    pass
+        embed_color = discord.Color.blue()
+        if c1:
+            embed_color = discord.Color(int(c1, 16))
+        elif c2:
+            embed_color = discord.Color(int(c2, 16))
 
         embed = discord.Embed(
-            title="✅ Khôi Phục Thành Công",
-            description=f"Đã cấp bổ sung **{restored_count}** role.",
-            color=discord.Color.green()
+            title="Role cá nhân hoá",
+            description="\n".join(lines) if lines else None,
+            color=embed_color
         )
-        await ctx.send(embed=embed, ephemeral=True)
 
-    # --- 4. LỆNH DỌN DẸP DATABASE SERVER (EPHEMERAL) ---
+        avatar_url = interaction.user.display_avatar.url if interaction.user.display_avatar else None
+        embed.set_footer(
+            text=f"người yêu cầu: {interaction.user.display_name} ({interaction.user.name})",
+            icon_url=avatar_url
+        )
 
-    @commands.hybrid_command(name="clear", description="Xóa toàn bộ dữ liệu cài đặt Role của server này.")
-    @commands.has_permissions(administrator=True)
-    async def clear_all_data(self, ctx):
-        self._ensure_db_structure()
-        guild_id = str(ctx.guild.id)
+        if icon:
+            embed.set_image(url=icon.url)
 
-        if guild_id in self.db.get("booster_roles", {}):
-            del self.db["booster_roles"][guild_id]
-            
-        if guild_id in self.db.get("links", {}):
-            del self.db["links"][guild_id]
+        file = None
+        if c1 or c2:
+            file = generate_color_preview(c1, c2)
+            embed.set_thumbnail(url="attachment://color_preview.png")
 
-        try:
-            success = await asyncio.to_thread(database.save_data, self.db)
-        except Exception as e:
-            print(f"[SAVE ERROR] {e}")
-            success = False
+        view = RoleRequestView(
+            requester_id=interaction.user.id,
+            name_val=name_val,
+            c1=c1,
+            c2=c2,
+            icon_bytes=icon_bytes
+        )
 
-        if success:
-            embed = discord.Embed(
-                title="🧹 Dọn Dẹp Dữ Liệu",
-                description="Đã xóa sạch toàn bộ dữ liệu cài đặt role của server này trên Database!",
-                color=discord.Color.green()
-            )
+        await interaction.response.send_message(
+            "✅ Đã gửi yêu cầu chỉnh sửa role cá nhân hoá thành công!",
+            ephemeral=True
+        )
+
+        if file:
+            await interaction.channel.send(embed=embed, file=file, view=view)
         else:
-            embed = discord.Embed(
-                title="❌ Lỗi Hệ Thống",
-                description="Đã xảy ra lỗi khi cập nhật Database!",
-                color=discord.Color.red()
-            )
-        await ctx.send(embed=embed, ephemeral=True)
-
-    # --- 5. SỰ KIỆN LẮNG NGHE ĐỔI ROLE REAL-TIME ---
-
-    @commands.Cog.listener()
-    async def on_member_update(self, before: discord.Member, after: discord.Member):
-        before_role_ids = {str(r.id) for r in before.roles}
-        after_role_ids = {str(r.id) for r in after.roles}
-
-        if before_role_ids == after_role_ids:
-            return
-
-        guild_id = str(after.guild.id)
-        guild_links = self.db.get("links", {}).get(guild_id, {})
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
-
-        if not guild_links or not booster_role_id:
-            return
-
-        roles_to_remove = []
-        roles_to_add = []
-        user_id = str(after.id)
-
-        for child_id_str, info in guild_links.items():
-            owner_user_id = info.get("user_id") if isinstance(info, dict) else str(info)
-
-            if not owner_user_id:
-                continue
-
-            if user_id == owner_user_id:
-                if booster_role_id in after_role_ids and child_id_str not in after_role_ids:
-                    role_obj = after.guild.get_role(int(child_id_str)) if str(child_id_str).isdigit() else None
-                    if role_obj:
-                        roles_to_add.append(role_obj)
-                
-                elif booster_role_id not in after_role_ids and child_id_str in after_role_ids:
-                    role_obj = after.guild.get_role(int(child_id_str)) if str(child_id_str).isdigit() else None
-                    if role_obj:
-                        roles_to_remove.append(role_obj)
-            else:
-                if child_id_str in after_role_ids:
-                    role_obj = after.guild.get_role(int(child_id_str)) if str(child_id_str).isdigit() else None
-                    if role_obj:
-                        roles_to_remove.append(role_obj)
-
-        if roles_to_add:
-            try:
-                await after.add_roles(*roles_to_add, reason="Liên kết ngầm: Có Role Booster")
-            except Exception as e:
-                print(f"[LỖI ADD] {e}")
-
-        if roles_to_remove:
-            try:
-                await after.remove_roles(*roles_to_remove, reason="Liên kết ngầm: Mất Role Booster hoặc sai chủ sở hữu")
-            except Exception as e:
-                print(f"[LỖI REMOVE] {e}")
+            await interaction.channel.send(embed=embed, view=view)
 
 
 async def setup(bot):
-    await bot.add_cog(CustomRole(bot))
-        
+    await bot.add_cog(CustomRoleRequestCog(bot))
