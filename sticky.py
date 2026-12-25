@@ -29,12 +29,24 @@ class StickyAdminCog(commands.Cog):
             pass
 
     async def _send_sticky(self, channel: discord.TextChannel, data: dict):
-        """Xóa sticky cũ và gửi lại tin nhắn văn bản thường (không Embed)."""
+        """Xóa sticky cũ và gửi lại tin nhắn văn bản thường kèm link GIF/ảnh (nếu có)."""
         await self._delete_old_sticky(channel, data.get("last_message_id"))
-        content = data.get("content", "")
-        if not content:
+
+        content = (data.get("content") or "").strip()
+        attachments = data.get("attachments") or []
+
+        # Ghép thêm link GIF/ảnh đính kèm vào cuối nội dung để Discord tự hiển thị ảnh/GIF
+        parts = []
+        if content:
+            parts.append(content)
+        if attachments:
+            parts.extend(attachments)
+
+        final_text = "\n".join(parts).strip()
+        if not final_text:
             return
-        new_msg = await channel.send(content=content)
+
+        new_msg = await channel.send(content=final_text)
         data["last_message_id"] = str(new_msg.id)
         await asyncio.to_thread(database.save_data, self.db)
 
@@ -42,7 +54,7 @@ class StickyAdminCog(commands.Cog):
 
     @app_commands.command(
         name="kbsticky",
-        description="[Admin] Quản lý Sticky Message văn bản thường bằng ID tin nhắn."
+        description="[Admin] Quản lý Sticky Message văn bản thường (hỗ trợ cả GIF/ảnh)."
     )
     @app_commands.describe(
         message_id="ID tin nhắn mẫu muốn lấy nội dung (vẫn nhập bất kỳ nếu chọn remove)",
@@ -62,7 +74,6 @@ class StickyAdminCog(commands.Cog):
         channel_id: str,
         action: app_commands.Choice[str]
     ):
-        # Kiểm tra quyền Administrator phòng hờ
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message(
                 "❌ Bạn cần quyền **Administrator** để dùng lệnh này!",
@@ -72,7 +83,6 @@ class StickyAdminCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         self._ensure_db()
 
-        # Kiểm tra ID kênh hợp lệ
         if not channel_id.strip().isdigit():
             return await interaction.followup.send(
                 "❌ **ID kênh** không hợp lệ! Vui lòng chỉ nhập số.",
@@ -130,9 +140,13 @@ class StickyAdminCog(commands.Cog):
                 ephemeral=True
             )
 
-        if not source_msg.content or not source_msg.content.strip():
+        content_text = (source_msg.content or "").strip()
+        attachment_urls = [att.url for att in source_msg.attachments]
+
+        # Cho phép nếu có chữ HOẶC có file GIF/ảnh đính kèm
+        if not content_text and not attachment_urls:
             return await interaction.followup.send(
-                "❌ Tin nhắn mẫu này không có nội dung văn bản (chỉ có ảnh hoặc embed)!",
+                "❌ Tin nhắn mẫu này không có nội dung văn bản hay GIF/ảnh đính kèm!",
                 ephemeral=True
             )
 
@@ -145,7 +159,8 @@ class StickyAdminCog(commands.Cog):
 
             self.db["sticky_plain"][ch_key] = {
                 "guild_id": str(interaction.guild.id),
-                "content": source_msg.content,
+                "content": content_text,
+                "attachments": attachment_urls,
                 "last_message_id": None
             }
             await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
@@ -155,14 +170,14 @@ class StickyAdminCog(commands.Cog):
             )
 
         elif act == "replace":
-            # Xóa sticky cũ nếu có
             if ch_key in self.db["sticky_plain"]:
                 old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
                 await self._delete_old_sticky(target_channel, old_id)
 
             self.db["sticky_plain"][ch_key] = {
                 "guild_id": str(interaction.guild.id),
-                "content": source_msg.content,
+                "content": content_text,
+                "attachments": attachment_urls,
                 "last_message_id": None
             }
             await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
@@ -187,7 +202,6 @@ class StickyAdminCog(commands.Cog):
 
         self.pending_channels.add(ch_key)
         try:
-            # Chờ 3 giây để tránh spam xóa/gửi khi chat nhanh
             await asyncio.sleep(3)
             data = self.db.get("sticky_plain", {}).get(ch_key)
             if data:
