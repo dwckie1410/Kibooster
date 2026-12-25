@@ -28,21 +28,50 @@ class StickyAdminCog(commands.Cog):
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
             pass
 
+    async def _get_fresh_content(self, guild: discord.Guild, data: dict) -> str:
+        """
+        Tự động đọc lại tin nhắn mẫu gốc để lấy link GIF/ảnh tươi mới nhất
+        (tránh lỗi hết hạn chữ ký CDN Discord sau 24h).
+        """
+        src_ch_id = data.get("source_channel_id")
+        src_msg_id = data.get("source_message_id")
+
+        if src_ch_id and src_msg_id and guild:
+            src_channel = guild.get_channel(int(src_ch_id))
+            if src_channel:
+                try:
+                    src_msg = await src_channel.fetch_message(int(src_msg_id))
+                    content_text = (src_msg.content or "").strip()
+                    attachment_urls = [att.url for att in src_msg.attachments]
+
+                    # Cập nhật lại bản dự phòng mới nhất
+                    data["content"] = content_text
+                    data["attachments"] = attachment_urls
+
+                    parts = []
+                    if content_text:
+                        parts.append(content_text)
+                    if attachment_urls:
+                        parts.extend(attachment_urls)
+                    return "\n".join(parts).strip()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    pass
+
+        # Dự phòng nếu tin nhắn mẫu gốc bị xóa hoặc không truy cập được
+        parts = []
+        fallback_text = (data.get("content") or "").strip()
+        fallback_atts = data.get("attachments") or []
+        if fallback_text:
+            parts.append(fallback_text)
+        if fallback_atts:
+            parts.extend(fallback_atts)
+        return "\n".join(parts).strip()
+
     async def _send_sticky(self, channel: discord.TextChannel, data: dict):
-        """Xóa sticky cũ và gửi lại tin nhắn văn bản thường kèm link GIF/ảnh (nếu có)."""
+        """Xóa sticky cũ và gửi lại tin nhắn văn bản thường kèm GIF/ảnh tươi mới."""
         await self._delete_old_sticky(channel, data.get("last_message_id"))
 
-        content = (data.get("content") or "").strip()
-        attachments = data.get("attachments") or []
-
-        # Ghép thêm link GIF/ảnh đính kèm vào cuối nội dung để Discord tự hiển thị ảnh/GIF
-        parts = []
-        if content:
-            parts.append(content)
-        if attachments:
-            parts.extend(attachments)
-
-        final_text = "\n".join(parts).strip()
+        final_text = await self._get_fresh_content(channel.guild, data)
         if not final_text:
             return
 
@@ -54,7 +83,7 @@ class StickyAdminCog(commands.Cog):
 
     @app_commands.command(
         name="kbsticky",
-        description="[Admin] Quản lý Sticky Message văn bản thường (hỗ trợ cả GIF/ảnh)."
+        description="[Admin] Quản lý Sticky Message văn bản thường (tự lấy GIF/ảnh tươi)."
     )
     @app_commands.describe(
         message_id="ID tin nhắn mẫu muốn lấy nội dung (vẫn nhập bất kỳ nếu chọn remove)",
@@ -124,12 +153,14 @@ class StickyAdminCog(commands.Cog):
                 ephemeral=True
             )
 
-        # Tìm tin nhắn mẫu ở kênh hiện tại hoặc kênh đích
+        # Tìm tin nhắn mẫu ở kênh hiện tại hoặc kênh đích và tự lưu lại source_channel_id
         source_msg = None
+        source_channel_id = None
         for ch in {interaction.channel, target_channel}:
             if ch:
                 try:
                     source_msg = await ch.fetch_message(int(message_id.strip()))
+                    source_channel_id = str(ch.id)
                     break
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     continue
@@ -143,12 +174,20 @@ class StickyAdminCog(commands.Cog):
         content_text = (source_msg.content or "").strip()
         attachment_urls = [att.url for att in source_msg.attachments]
 
-        # Cho phép nếu có chữ HOẶC có file GIF/ảnh đính kèm
         if not content_text and not attachment_urls:
             return await interaction.followup.send(
                 "❌ Tin nhắn mẫu này không có nội dung văn bản hay GIF/ảnh đính kèm!",
                 ephemeral=True
             )
+
+        new_data = {
+            "guild_id": str(interaction.guild.id),
+            "source_channel_id": source_channel_id,
+            "source_message_id": str(source_msg.id),
+            "content": content_text,
+            "attachments": attachment_urls,
+            "last_message_id": None
+        }
 
         if act == "add":
             if ch_key in self.db["sticky_plain"]:
@@ -157,15 +196,11 @@ class StickyAdminCog(commands.Cog):
                     ephemeral=True
                 )
 
-            self.db["sticky_plain"][ch_key] = {
-                "guild_id": str(interaction.guild.id),
-                "content": content_text,
-                "attachments": attachment_urls,
-                "last_message_id": None
-            }
+            self.db["sticky_plain"][ch_key] = new_data
             await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
             return await interaction.followup.send(
-                f"✅ Đã **thêm** sticky msg ngay vào kênh {target_channel.mention}!",
+                f"✅ Đã **thêm** sticky msg ngay vào kênh {target_channel.mention}!\n"
+                f"📌 *Lưu ý: Giữ nguyên tin nhắn mẫu gốc để bot luôn lấy được link GIF/ảnh mới nhất.*",
                 ephemeral=True
             )
 
@@ -174,15 +209,11 @@ class StickyAdminCog(commands.Cog):
                 old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
                 await self._delete_old_sticky(target_channel, old_id)
 
-            self.db["sticky_plain"][ch_key] = {
-                "guild_id": str(interaction.guild.id),
-                "content": content_text,
-                "attachments": attachment_urls,
-                "last_message_id": None
-            }
+            self.db["sticky_plain"][ch_key] = new_data
             await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
             return await interaction.followup.send(
-                f"🔄 Đã **thay thế** sticky msg mới cho kênh {target_channel.mention}!",
+                f"🔄 Đã **thay thế** sticky msg mới cho kênh {target_channel.mention}!\n"
+                f"📌 *Lưu ý: Giữ nguyên tin nhắn mẫu gốc để bot luôn lấy được link GIF/ảnh mới nhất.*",
                 ephemeral=True
             )
 
