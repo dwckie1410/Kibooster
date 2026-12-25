@@ -1,13 +1,19 @@
+import asyncio
+import base64
 import io
 import re
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.http import Route
 from PIL import Image, ImageDraw
+import database
+
+MAX_ICON_BYTES = 256 * 1024  # Giới hạn 256 KB của Discord Role Icon
 
 
 # ==============================================================================
-# HÀM HỖ TRỢ: CHUẨN HÓA MÃ MÀU & VẼ ẢNH MINH HỌA MÀU
+# HÀM HỖ TRỢ: MÃ MÀU, ẢNH PREVIEW, NÉN ICON & GỌI DISCORD REST API
 # ==============================================================================
 
 def clean_hex_color(raw: str):
@@ -45,16 +51,225 @@ def generate_color_preview(hex1: str = None, hex2: str = None) -> discord.File:
     return discord.File(buffer, filename="color_preview.png")
 
 
+def compress_role_icon(raw_bytes: bytes) -> tuple[bytes, str]:
+    """Tự động nén ảnh Role Icon xuống dưới 256 KB bằng Pillow."""
+    if len(raw_bytes) <= MAX_ICON_BYTES:
+        if raw_bytes.startswith(b"\x89PNG"):
+            return raw_bytes, "image/png"
+        if raw_bytes.startswith(b"\xff\xd8"):
+            return raw_bytes, "image/jpeg"
+        if raw_bytes.startswith(b"GIF"):
+            return raw_bytes, "image/gif"
+        return raw_bytes, "image/png"
+
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    for size in (256, 128, 96, 64):
+        resized = img.copy()
+        resized.thumbnail((size, size), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        resized.save(buf, format="PNG", optimize=True)
+        data = buf.getvalue()
+        if len(data) <= MAX_ICON_BYTES:
+            return data, "image/png"
+
+    buf = io.BytesIO()
+    img.thumbnail((64, 64), Image.Resampling.LANCZOS)
+    img.save(buf, format="WEBP", quality=80)
+    return buf.getvalue(), "image/webp"
+
+
+async def patch_role_full(
+    bot: discord.Client,
+    role: discord.Role,
+    name: str = None,
+    hex1: str = None,
+    hex2: str = None,
+    icon_bytes: bytes = None,
+    icon_mime: str = "image/png",
+    reason: str = "Duyệt Role cá nhân hoá"
+):
+    """Cập nhật đồng thời Tên, Màu (đơn/gradient) và Icon qua Discord REST API."""
+    payload = {}
+
+    if name:
+        payload["name"] = name
+
+    if hex1 or hex2:
+        c1 = int(hex1.lstrip("#"), 16) if hex1 else int(hex2.lstrip("#"), 16)
+        if hex1 and hex2:
+            c2 = int(hex2.lstrip("#"), 16)
+            payload["colors"] = {
+                "primary_color": c1,
+                "secondary_color": c2,
+                "tertiary_color": None
+            }
+        else:
+            payload["color"] = c1
+            payload["colors"] = {
+                "primary_color": c1,
+                "secondary_color": None,
+                "tertiary_color": None
+            }
+
+    if icon_bytes:
+        b64 = base64.b64encode(icon_bytes).decode("ascii")
+        payload["icon"] = f"data:{icon_mime};base64,{b64}"
+
+    if not payload:
+        return
+
+    route = Route(
+        "PATCH",
+        "/guilds/{guild_id}/roles/{role_id}",
+        guild_id=role.guild.id,
+        role_id=role.id
+    )
+    await bot.http.request(route, json=payload, reason=reason)
+
+
 # ==============================================================================
-# VIEW CHỨA NÚT COPY NHANH (TRẢ VỀ TIN NHẮN ẨN DỄ COPY TRÊN ĐIỆN THOẠI)
+# VIEW CHỨA NÚT "DUYỆT" (ADMIN/MOD) VÀ "COPY NHANH"
 # ==============================================================================
 
-class CopyRequestView(discord.ui.View):
-    def __init__(self, name_val=None, c1=None, c2=None):
+class RoleRequestView(discord.ui.View):
+    def __init__(self, requester_id: int, name_val=None, c1=None, c2=None, icon_bytes: bytes = None):
         super().__init__(timeout=None)
+        self.requester_id = requester_id
         self.name_val = name_val
         self.c1 = c1
         self.c2 = c2
+        self.icon_bytes = icon_bytes
+
+        if not (name_val or c1 or c2):
+            self.remove_item(self.btn_copy)
+
+    @discord.ui.button(label="Duyệt", style=discord.ButtonStyle.success, emoji="✅")
+    async def btn_approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        perms = interaction.user.guild_permissions
+        if not (perms.manage_roles or perms.administrator):
+            return await interaction.response.send_message(
+                "❌ Chỉ **Admin/Mod** (quyền Manage Roles) mới có thể duyệt yêu cầu này!",
+                ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        guild_id = str(guild.id)
+
+        db = await asyncio.to_thread(database.load_data)
+        if not isinstance(db, dict):
+            db = {}
+        db.setdefault("links", {})
+        db.setdefault("booster_roles", {})
+        db.setdefault("boundary_roles", {})
+
+        guild_links = db["links"].setdefault(guild_id, {})
+        target_member = guild.get_member(self.requester_id)
+        if not target_member:
+            try:
+                target_member = await guild.fetch_member(self.requester_id)
+            except discord.NotFound:
+                return await interaction.followup.send(
+                    "❌ Không tìm thấy thành viên này trong server (có thể đã rời server)!",
+                    ephemeral=True
+                )
+
+        compressed_icon = None
+        icon_mime = "image/png"
+        if self.icon_bytes:
+            try:
+                compressed_icon, icon_mime = await asyncio.to_thread(compress_role_icon, self.icon_bytes)
+            except Exception as e:
+                return await interaction.followup.send(
+                    f"❌ Lỗi khi xử lý/nén ảnh icon: `{e}`",
+                    ephemeral=True
+                )
+
+        existing_role = None
+        for child_id_str, info in guild_links.items():
+            owner_id = info.get("user_id") if isinstance(info, dict) else str(info)
+            if str(owner_id) == str(self.requester_id) and str(child_id_str).isdigit():
+                r = guild.get_role(int(child_id_str))
+                if r:
+                    existing_role = r
+                    break
+
+        created_new = False
+        action_note = ""
+
+        try:
+            if existing_role:
+                await patch_role_full(
+                    interaction.client,
+                    existing_role,
+                    name=self.name_val,
+                    hex1=self.c1,
+                    hex2=self.c2,
+                    icon_bytes=compressed_icon,
+                    icon_mime=icon_mime,
+                    reason=f"Duyệt yêu cầu /kb bởi {interaction.user}"
+                )
+                target_role = existing_role
+                action_note = f"Đã cập nhật trực tiếp Role {target_role.mention}."
+            else:
+                new_name = self.name_val or f"Role của {target_member.display_name}"
+                target_role = await guild.create_role(
+                    name=new_name,
+                    reason=f"Tạo Role cá nhân hoá cho {target_member} (duyệt bởi {interaction.user})"
+                )
+                created_new = True
+
+                boundary_id = db.get("boundary_roles", {}).get(guild_id)
+                if boundary_id and str(boundary_id).isdigit():
+                    boundary_role = guild.get_role(int(boundary_id))
+                    if boundary_role:
+                        desired_pos = boundary_role.position + 1
+                        bot_top = guild.me.top_role.position - 1
+                        safe_pos = min(desired_pos, bot_top)
+                        if safe_pos > 0:
+                            await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
+
+                await patch_role_full(
+                    interaction.client,
+                    target_role,
+                    name=self.name_val,
+                    hex1=self.c1,
+                    hex2=self.c2,
+                    icon_bytes=compressed_icon,
+                    icon_mime=icon_mime,
+                    reason=f"Áp dụng cấu hình Role cá nhân hoá bởi {interaction.user}"
+                )
+
+                guild_links[str(target_role.id)] = {"user_id": str(self.requester_id)}
+                await asyncio.to_thread(database.save_data, db)
+
+                booster_id = db.get("booster_roles", {}).get(guild_id)
+                if booster_id and any(str(r.id) == str(booster_id) for r in target_member.roles):
+                    await target_member.add_roles(target_role, reason="Cấp Role Custom mới duyệt")
+                    action_note = f"Đã tạo mới, liên kết & cấp {target_role.mention} cho {target_member.mention}."
+                else:
+                    action_note = f"Đã tạo mới & liên kết {target_role.mention} (sẽ tự cấp khi {target_member.mention} có Role Booster)."
+
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "❌ Bot thiếu quyền **Manage Roles**, hoặc vị trí Role của Bot thấp hơn role cần chỉnh/role biên giới!",
+                ephemeral=True
+            )
+        except discord.HTTPException as e:
+            return await interaction.followup.send(
+                f"❌ Discord API từ chối (kiểm tra cấp Boost server cho Gradient/Icon): `{e}`",
+                ephemeral=True
+            )
+
+        button.disabled = True
+        button.label = f"Đã duyệt ({interaction.user.display_name})"
+        try:
+            await interaction.message.edit(view=self)
+        except Exception:
+            pass
+
+        status_title = "✨ Đã tạo & duyệt" if created_new else "✅ Đã duyệt cập nhật"
+        await interaction.followup.send(f"{status_title}: {action_note}", ephemeral=True)
 
     @discord.ui.button(label="Copy nhanh", style=discord.ButtonStyle.secondary, emoji="📋")
     async def btn_copy(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -71,17 +286,45 @@ class CopyRequestView(discord.ui.View):
                 "⚠️ Không có thông tin chữ hoặc mã màu để copy!",
                 ephemeral=True
             )
-
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 # ==============================================================================
-# COG XỬ LÝ LỆNH /kb
+# COG XỬ LÝ LỆNH /kb VÀ /kbbarrier
 # ==============================================================================
 
 class CustomRoleRequestCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    @app_commands.command(
+        name="kbbarrier",
+        description="[Admin] Thiết lập role biên giới (mốc xếp Role Custom mới tạo lên trên)."
+    )
+    @app_commands.describe(role="Role dùng làm mốc biên giới")
+    @app_commands.default_permissions(manage_roles=True)
+    async def set_boundary_role(self, interaction: discord.Interaction, role: discord.Role):
+        if not (interaction.user.guild_permissions.manage_roles or interaction.user.guild_permissions.administrator):
+            return await interaction.response.send_message(
+                "❌ Bạn cần quyền **Manage Roles** để dùng lệnh này!",
+                ephemeral=True
+            )
+
+        await interaction.response.defer(ephemeral=True)
+        db = await asyncio.to_thread(database.load_data)
+        if not isinstance(db, dict):
+            db = {}
+        db.setdefault("boundary_roles", {})
+        db["boundary_roles"][str(interaction.guild.id)] = str(role.id)
+
+        success = await asyncio.to_thread(database.save_data, db)
+        if success:
+            await interaction.followup.send(
+                f"✅ Đã đặt role biên giới là {role.mention}! Các Role Custom mới tạo khi bấm **Duyệt** sẽ được xếp ngay phía trên role này.",
+                ephemeral=True
+            )
+        else:
+            await interaction.followup.send("❌ Lỗi khi lưu dữ liệu vào Database!", ephemeral=True)
 
     @app_commands.command(name="kb", description="Yêu cầu chỉnh sửa Role cá nhân hoá.")
     @app_commands.describe(
@@ -100,14 +343,12 @@ class CustomRoleRequestCog(commands.Cog):
     ):
         name_val = ten.strip() if ten else None
 
-        # Kiểm tra người dùng có chọn ít nhất 1 tùy chọn không
         if not name_val and not mau_1 and not mau_2 and not icon:
             return await interaction.response.send_message(
                 "⚠️ Bạn chưa chọn mục nào để thay đổi! Vui lòng bấm **Thêm** ít nhất 1 tùy chọn.",
                 ephemeral=True
             )
 
-        # Kiểm tra và chuẩn hóa mã màu (tự động bỏ dấu # nếu có)
         c1 = None
         if mau_1:
             c1 = clean_hex_color(mau_1)
@@ -126,14 +367,15 @@ class CustomRoleRequestCog(commands.Cog):
                     ephemeral=True
                 )
 
-        # Kiểm tra file đính kèm có phải là ảnh không
-        if icon and (not icon.content_type or not icon.content_type.startswith("image/")):
-            return await interaction.response.send_message(
-                "❌ File đính kèm ở mục **icon** phải là hình ảnh (PNG, JPG, GIF, WEBP...)",
-                ephemeral=True
-            )
+        icon_bytes = None
+        if icon:
+            if not icon.content_type or not icon.content_type.startswith("image/"):
+                return await interaction.response.send_message(
+                    "❌ File đính kèm ở mục **icon** phải là hình ảnh (PNG, JPG, GIF, WEBP...)",
+                    ephemeral=True
+                )
+            icon_bytes = await icon.read()
 
-        # Xây dựng nội dung Embed (chỉ thêm dòng nào có nhập dữ liệu)
         lines = []
         if name_val:
             lines.append(f"- Tên: `{name_val}`")
@@ -142,7 +384,6 @@ class CustomRoleRequestCog(commands.Cog):
         if c2:
             lines.append(f"- Mã màu 2: #`{c2}`")
 
-        # Đổi màu viền dọc của Embed theo màu người dùng nhập
         embed_color = discord.Color.blue()
         if c1:
             embed_color = discord.Color(int(c1, 16))
@@ -155,33 +396,33 @@ class CustomRoleRequestCog(commands.Cog):
             color=embed_color
         )
 
-        # Người yêu cầu đặt ở góc dưới (Footer) kèm avatar
         avatar_url = interaction.user.display_avatar.url if interaction.user.display_avatar else None
         embed.set_footer(
             text=f"người yêu cầu: {interaction.user.display_name} ({interaction.user.name})",
             icon_url=avatar_url
         )
 
-        # Nếu có tải ảnh icon lên thì hiển thị trong Embed
         if icon:
             embed.set_image(url=icon.url)
 
-        # Vẽ ảnh minh họa màu ở góc (Thumbnail) nếu có thay đổi màu
         file = None
         if c1 or c2:
             file = generate_color_preview(c1, c2)
             embed.set_thumbnail(url="attachment://color_preview.png")
 
-        # Chỉ hiện nút Copy nhanh nếu có ít nhất 1 thông tin chữ hoặc mã màu
-        view = CopyRequestView(name_val, c1, c2) if (name_val or c1 or c2) else None
+        view = RoleRequestView(
+            requester_id=interaction.user.id,
+            name_val=name_val,
+            c1=c1,
+            c2=c2,
+            icon_bytes=icon_bytes
+        )
 
-        # Báo riêng cho người dùng biết đã gửi thành công
         await interaction.response.send_message(
             "✅ Đã gửi yêu cầu chỉnh sửa role cá nhân hoá thành công!",
             ephemeral=True
         )
 
-        # Gửi Embed yêu cầu công khai ra kênh chat kèm nút Copy nhanh
         if file:
             await interaction.channel.send(embed=embed, file=file, view=view)
         else:
@@ -190,4 +431,3 @@ class CustomRoleRequestCog(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(CustomRoleRequestCog(bot))
-    
