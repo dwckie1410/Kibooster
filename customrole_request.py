@@ -507,3 +507,88 @@ class CustomRoleRequestCog(commands.Cog):
                 if r:
                     existing_role = r
                     break
+
+        try:
+            if existing_role:
+                await patch_role_full(
+                    existing_role,
+                    name=name_val,
+                    hex1=c1,
+                    hex2=c2,
+                    icon_bytes=compressed_icon,
+                    reason=f"Lệnh /kbedit bởi {interaction.user}"
+                )
+                return await interaction.followup.send(
+                    f"✅ Đã cập nhật Role {existing_role.mention} của {user.mention}!",
+                    ephemeral=True
+                )
+            else:
+                new_name = name_val or f"Role của {user.display_name}"
+                target_role = await guild.create_role(
+                    name=new_name,
+                    reason=f"Tạo Role bằng /kbedit cho {user} (bởi {interaction.user})"
+                )
+
+                try:
+                    await patch_role_full(
+                        target_role,
+                        name=name_val,
+                        hex1=c1,
+                        hex2=c2,
+                        icon_bytes=compressed_icon,
+                        reason=f"Cấu hình Role bằng /kbedit bởi {interaction.user}"
+                    )
+                except Exception as e:
+                    try:
+                        await target_role.delete(reason="Hoàn tác do lỗi cập nhật màu/icon")
+                    except Exception:
+                        pass
+                    err_text = str(e)[:1500]
+                    return await interaction.followup.send(
+                        f"❌ Lỗi khi đổi màu/icon (đã tự xóa role vừa tạo):\n```{err_text}```",
+                        ephemeral=True
+                    )
+
+                boundary_id = db.get("boundary_roles", {}).get(guild_id)
+                if boundary_id and str(boundary_id).isdigit():
+                    boundary_role = guild.get_role(int(boundary_id))
+                    if boundary_role:
+                        desired_pos = boundary_role.position + 1
+                        bot_top = guild.me.top_role.position - 1
+                        safe_pos = min(desired_pos, bot_top)
+                        if safe_pos > 0:
+                            try:
+                                await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
+                            except discord.HTTPException as e:
+                                print(f"[POSITION WARNING] Không thể xếp vị trí role: {e}")
+
+                guild_links[str(target_role.id)] = {"user_id": str(user.id)}
+                await asyncio.to_thread(database.save_data, db)
+
+                booster_id = db.get("booster_roles", {}).get(guild_id)
+                if booster_id and any(str(r.id) == str(booster_id) for r in user.roles):
+                    await user.add_roles(target_role, reason="Cấp Role Custom qua /kbedit")
+                    return await interaction.followup.send(
+                        f"✨ Đã tạo mới, liên kết & cấp {target_role.mention} cho {user.mention}!",
+                        ephemeral=True
+                    )
+                return await interaction.followup.send(
+                    f"✨ Đã tạo mới & liên kết {target_role.mention} cho {user.mention} (sẽ tự cấp khi họ có Role Booster).",
+                    ephemeral=True
+                )
+
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                "❌ Bot thiếu quyền **Manage Roles**, hoặc vị trí Role của Bot thấp hơn role cần chỉnh!",
+                ephemeral=True
+            )
+        except discord.HTTPException as e:
+            err_text = str(e)[:1500]
+            return await interaction.followup.send(
+                f"❌ Discord API từ chối:\n```{err_text}```",
+                ephemeral=True
+            )
+
+
+async def setup(bot):
+    await bot.add_cog(CustomRoleRequestCog(bot))
