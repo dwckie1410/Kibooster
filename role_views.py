@@ -11,7 +11,7 @@ import database
 
 class RoleListView(discord.ui.View):
     def __init__(self, ctx, pages):
-        super().__init__(timeout=120)  # Nút bấm hoạt động trong 120 giây
+        super().__init__(timeout=120)
         self.ctx = ctx
         self.pages = pages
         self.current_page = 0
@@ -28,7 +28,7 @@ class RoleListView(discord.ui.View):
         """Đảm bảo chỉ người dùng gõ lệnh mới có thể bấm nút."""
         if interaction.user != self.ctx.author:
             await interaction.response.send_message(
-                "❌ Bạn không thể dùng nút chuyển trang của người khác!", 
+                "❌ Bạn không thể dùng nút chuyển trang của người khác!",
                 ephemeral=True
             )
             return False
@@ -82,14 +82,15 @@ class RoleViewsCog(commands.Cog):
 
     # --- 1. LỆNH CẤU HÌNH ROLE BOOSTER DÙNG CHUNG (CÔNG KHAI) ---
 
-    @commands.hybrid_command(name="booster", description="Thiết lập Role Booster cố định cho server.")
+    @commands.hybrid_command(name="kbbooster", description="Thiết lập Role Booster cố định cho server.")
     @app_commands.describe(booster_role="Role Booster chung của Server")
     @commands.has_permissions(manage_roles=True)
     async def set_booster_role(self, ctx, booster_role: discord.Role):
+        self.db = await asyncio.to_thread(database.load_data)
         self._ensure_db_structure()
         guild_id = str(ctx.guild.id)
         self.db["booster_roles"][guild_id] = str(booster_role.id)
-        
+
         try:
             success = await asyncio.to_thread(database.save_data, self.db)
         except Exception as e:
@@ -101,25 +102,25 @@ class RoleViewsCog(commands.Cog):
                 title="✅ Cài Đặt Role Booster Thành Công",
                 description=(
                     f"⚡ **Role Booster chung:** {booster_role.mention} (ID: `{booster_role.id}`)\n\n"
-                    f"📌 *Có thể dùng Slash:* `/link <role_custom> <user>` hoặc `kb.link <@role> <@user>`"
+                    f"📌 *Có thể dùng Slash:* `/kblink <role_custom> <user>` hoặc `kb.kblink <@role> <@user>`"
                 ),
                 color=discord.Color.green()
             )
-            await ctx.send(embed=embed)  # Công khai tin nhắn
+            await ctx.send(embed=embed)
         else:
             embed = discord.Embed(
                 title="❌ Lỗi Hệ Thống",
                 description="Đã xảy ra lỗi khi lưu dữ liệu vào Database!",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed)  # Công khai tin nhắn
+            await ctx.send(embed=embed)
 
     # --- 2. LỆNH XEM DANH SÁCH (CHỈ MÌNH BẢN THÂN THẤY - EPHEMERAL) ---
 
-    @commands.hybrid_command(name="list", description="Xem danh sách Role Booster chung và các Role Custom.")
+    @commands.hybrid_command(name="kblist", description="Xem danh sách Role Booster chung và các Role Custom.")
     async def list_links(self, ctx):
         try:
-            self.db = database.load_data()  # Cập nhật dữ liệu mới nhất
+            self.db = await asyncio.to_thread(database.load_data)
             self._ensure_db_structure()
             guild_id = str(ctx.guild.id)
             links = self.db.get("links", {}).get(guild_id, {})
@@ -130,8 +131,8 @@ class RoleViewsCog(commands.Cog):
                 booster_role = ctx.guild.get_role(int(booster_role_id))
 
             booster_name = (
-                booster_role.mention if booster_role 
-                else (f"ID: `{booster_role_id}`" if booster_role_id 
+                booster_role.mention if booster_role
+                else (f"ID: `{booster_role_id}`" if booster_role_id
                 else "❌ *Chưa thiết lập*")
             )
 
@@ -170,8 +171,8 @@ class RoleViewsCog(commands.Cog):
                     owner_mention = owner_member.mention if owner_member else (f"`{user_id}`" if user_id else "Không xác định")
 
                     embed.add_field(
-                        name=f"📌 {title_text}", 
-                        value=f"🎭 **Role Custom:** {child_mention}\n👤 **Chủ sở hữu:** {owner_mention}", 
+                        name=f"📌 {title_text}",
+                        value=f"🎭 **Role Custom:** {child_mention}\n👤 **Chủ sở hữu:** {owner_mention}",
                         inline=False
                     )
 
@@ -196,4 +197,3 @@ class RoleViewsCog(commands.Cog):
 
 async def setup(bot):
     await bot.add_cog(RoleViewsCog(bot))
-    
