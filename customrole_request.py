@@ -1,11 +1,9 @@
 import asyncio
-import base64
 import io
 import re
 import discord
 from discord import app_commands
 from discord.ext import commands
-from discord.http import Route
 from PIL import Image, ImageDraw
 import database
 
@@ -13,7 +11,7 @@ MAX_ICON_BYTES = 256 * 1024  # Giới hạn 256 KB của Discord Role Icon
 
 
 # ==============================================================================
-# HÀM HỖ TRỢ: MÃ MÀU, ẢNH PREVIEW, NÉN ICON & GỌI DISCORD REST API
+# HÀM HỖ TRỢ: MÃ MÀU, ẢNH PREVIEW, NÉN ICON & CẬP NHẬT ROLE
 # ==============================================================================
 
 def clean_hex_color(raw: str):
@@ -51,16 +49,10 @@ def generate_color_preview(hex1: str = None, hex2: str = None) -> discord.File:
     return discord.File(buffer, filename="color_preview.png")
 
 
-def compress_role_icon(raw_bytes: bytes) -> tuple[bytes, str]:
+def compress_role_icon(raw_bytes: bytes) -> bytes:
     """Tự động nén ảnh Role Icon xuống dưới 256 KB bằng Pillow."""
     if len(raw_bytes) <= MAX_ICON_BYTES:
-        if raw_bytes.startswith(b"\x89PNG"):
-            return raw_bytes, "image/png"
-        if raw_bytes.startswith(b"\xff\xd8"):
-            return raw_bytes, "image/jpeg"
-        if raw_bytes.startswith(b"GIF"):
-            return raw_bytes, "image/gif"
-        return raw_bytes, "image/png"
+        return raw_bytes
 
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
     for size in (256, 128, 96, 64):
@@ -70,56 +62,41 @@ def compress_role_icon(raw_bytes: bytes) -> tuple[bytes, str]:
         resized.save(buf, format="PNG", optimize=True)
         data = buf.getvalue()
         if len(data) <= MAX_ICON_BYTES:
-            return data, "image/png"
+            return data
 
     buf = io.BytesIO()
     img.thumbnail((64, 64), Image.Resampling.LANCZOS)
     img.save(buf, format="WEBP", quality=80)
-    return buf.getvalue(), "image/webp"
+    return buf.getvalue()
 
 
 async def patch_role_full(
-    bot: discord.Client,
     role: discord.Role,
     name: str = None,
     hex1: str = None,
     hex2: str = None,
     icon_bytes: bytes = None,
-    icon_mime: str = "image/png",
     reason: str = "Duyệt Role cá nhân hoá"
 ):
-    """Cập nhật đồng thời Tên, Màu (đơn/gradient) và Icon qua Discord REST API."""
-    payload = {}
+    """Cập nhật đồng thời Tên, Màu (đơn/gradient) và Icon bằng discord.py 2.7.1."""
+    kwargs = {"reason": reason}
 
     if name:
-        payload["name"] = name
+        kwargs["name"] = name
 
     if hex1 and hex2:
-        c1 = int(hex1.lstrip("#"), 16)
-        c2 = int(hex2.lstrip("#"), 16)
-        payload["colors"] = {
-            "primary_color": c1,
-            "secondary_color": c2,
-            "tertiary_color": None
-        }
+        kwargs["colour"] = discord.Colour(int(hex1.lstrip("#"), 16))
+        kwargs["secondary_colour"] = discord.Colour(int(hex2.lstrip("#"), 16))
     elif hex1 or hex2:
-        c1 = int((hex1 or hex2).lstrip("#"), 16)
-        payload["color"] = c1
+        kwargs["colour"] = discord.Colour(int((hex1 or hex2).lstrip("#"), 16))
 
     if icon_bytes:
-        b64 = base64.b64encode(icon_bytes).decode("ascii")
-        payload["icon"] = f"data:{icon_mime};base64,{b64}"
+        kwargs["display_icon"] = icon_bytes
 
-    if not payload:
+    if len(kwargs) <= 1:  # Chỉ có 'reason'
         return
 
-    route = Route(
-        "PATCH",
-        "/guilds/{guild_id}/roles/{role_id}",
-        guild_id=role.guild.id,
-        role_id=role.id
-    )
-    await bot.http.request(route, json=payload, reason=reason)
+    await role.edit(**kwargs)
 
 
 # ==============================================================================
@@ -170,13 +147,13 @@ class RoleRequestView(discord.ui.View):
                 )
 
         compressed_icon = None
-        icon_mime = "image/png"
         if self.icon_bytes:
             try:
-                compressed_icon, icon_mime = await asyncio.to_thread(compress_role_icon, self.icon_bytes)
+                compressed_icon = await asyncio.to_thread(compress_role_icon, self.icon_bytes)
             except Exception as e:
+                err_text = str(e)[:1500]
                 return await interaction.followup.send(
-                    f"❌ Lỗi khi xử lý/nén ảnh icon: `{e}`",
+                    f"❌ Lỗi khi xử lý/nén ảnh icon:\n```{err_text}```",
                     ephemeral=True
                 )
 
@@ -195,13 +172,11 @@ class RoleRequestView(discord.ui.View):
         try:
             if existing_role:
                 await patch_role_full(
-                    interaction.client,
                     existing_role,
                     name=self.name_val,
                     hex1=self.c1,
                     hex2=self.c2,
                     icon_bytes=compressed_icon,
-                    icon_mime=icon_mime,
                     reason=f"Duyệt yêu cầu /kb bởi {interaction.user}"
                 )
                 target_role = existing_role
@@ -214,26 +189,24 @@ class RoleRequestView(discord.ui.View):
                 )
                 created_new = True
 
-                # 1. Áp dụng màu (đơn/gradient) và icon qua REST API
+                # 1. Áp dụng màu (đơn/gradient) và icon
                 try:
                     await patch_role_full(
-                        interaction.client,
                         target_role,
                         name=self.name_val,
                         hex1=self.c1,
                         hex2=self.c2,
                         icon_bytes=compressed_icon,
-                        icon_mime=icon_mime,
                         reason=f"Áp dụng cấu hình Role cá nhân hoá bởi {interaction.user}"
                     )
                 except Exception as e:
-                    # Hoàn tác: xóa role vừa tạo để tránh đẻ rác role mặc định
                     try:
                         await target_role.delete(reason="Hoàn tác do lỗi cập nhật màu/icon")
                     except Exception:
                         pass
+                    err_text = str(e)[:1500]
                     return await interaction.followup.send(
-                        f"❌ Lỗi khi đổi màu/icon (đã tự xóa role vừa tạo): `{e}`",
+                        f"❌ Lỗi khi đổi màu/icon (đã tự xóa role vừa tạo):\n```{err_text}```",
                         ephemeral=True
                     )
 
@@ -269,8 +242,9 @@ class RoleRequestView(discord.ui.View):
                 ephemeral=True
             )
         except discord.HTTPException as e:
+            err_text = str(e)[:1500]
             return await interaction.followup.send(
-                f"❌ Discord API từ chối (kiểm tra cấp Boost server cho Gradient/Icon): `{e}`",
+                f"❌ Discord API từ chối:\n```{err_text}```",
                 ephemeral=True
             )
 
@@ -303,7 +277,7 @@ class RoleRequestView(discord.ui.View):
 
 
 # ==============================================================================
-# COG XỬ LÝ LỆNH /kb VÀ /kbbarrier
+# COG XỬ LÝ LỆNH /kb, /kbbarrier VÀ /kbedit
 # ==============================================================================
 
 class CustomRoleRequestCog(commands.Cog):
@@ -333,7 +307,7 @@ class CustomRoleRequestCog(commands.Cog):
         success = await asyncio.to_thread(database.save_data, db)
         if success:
             await interaction.followup.send(
-                f"✅ Đã đặt role biên giới là {role.mention}! Các Role Custom mới tạo khi bấm **Duyệt** sẽ được xếp ngay phía trên role này.",
+                f"✅ Đã đặt role biên giới là {role.mention}! Các Role Custom mới tạo khi bấm **Duyệt** hoặc dùng `/kbedit` sẽ được xếp ngay phía trên role này.",
                 ephemeral=True
             )
         else:
@@ -441,6 +415,95 @@ class CustomRoleRequestCog(commands.Cog):
         else:
             await interaction.channel.send(embed=embed, view=view)
 
+    @app_commands.command(
+        name="kbedit",
+        description="[Admin] Chỉnh sửa hoặc tạo Role cá nhân hoá thủ công cho thành viên."
+    )
+    @app_commands.describe(
+        user="Thành viên cần tạo/chỉnh role",
+        ten="Tên role mới (bỏ qua nếu không đổi)",
+        mau_1="Mã màu 1, VD: FF5733 hoặc #FF5733 (bỏ qua nếu không đổi)",
+        mau_2="Mã màu 2, VD: 3498DB hoặc #3498DB (bỏ qua nếu không đổi)",
+        icon="Ảnh icon cho role (bỏ qua nếu không đổi)"
+    )
+    @app_commands.default_permissions(manage_roles=True)
+    async def kb_edit(
+        self,
+        interaction: discord.Interaction,
+        user: discord.Member,
+        ten: str = None,
+        mau_1: str = None,
+        mau_2: str = None,
+        icon: discord.Attachment = None
+    ):
+        perms = interaction.user.guild_permissions
+        if not (perms.manage_roles or perms.administrator):
+            return await interaction.response.send_message(
+                "❌ Chỉ **Admin/Mod** (quyền Manage Roles) mới có thể dùng lệnh này!",
+                ephemeral=True
+            )
 
-async def setup(bot):
-    await bot.add_cog(CustomRoleRequestCog(bot))
+        name_val = ten.strip() if ten else None
+        if not name_val and not mau_1 and not mau_2 and not icon:
+            return await interaction.response.send_message(
+                "⚠️ Bạn chưa nhập thông tin nào để chỉnh sửa (`ten`, `mau_1`, `mau_2`, hoặc `icon`).",
+                ephemeral=True
+            )
+
+        c1 = None
+        if mau_1:
+            c1 = clean_hex_color(mau_1)
+            if not c1:
+                return await interaction.response.send_message(
+                    f"❌ **Mã màu 1** (`{mau_1}`) không hợp lệ! Nhập đúng mã Hex 6 ký tự.",
+                    ephemeral=True
+                )
+
+        c2 = None
+        if mau_2:
+            c2 = clean_hex_color(mau_2)
+            if not c2:
+                return await interaction.response.send_message(
+                    f"❌ **Mã màu 2** (`{mau_2}`) không hợp lệ! Nhập đúng mã Hex 6 ký tự.",
+                    ephemeral=True
+                )
+
+        compressed_icon = None
+        if icon:
+            if not icon.content_type or not icon.content_type.startswith("image/"):
+                return await interaction.response.send_message(
+                    "❌ File đính kèm ở mục **icon** phải là hình ảnh (PNG, JPG, GIF, WEBP...)",
+                    ephemeral=True
+                )
+            await interaction.response.defer(ephemeral=True)
+            try:
+                raw_bytes = await icon.read()
+                compressed_icon = await asyncio.to_thread(compress_role_icon, raw_bytes)
+            except Exception as e:
+                err_text = str(e)[:1500]
+                return await interaction.followup.send(
+                    f"❌ Lỗi khi xử lý/nén ảnh icon:\n```{err_text}```",
+                    ephemeral=True
+                )
+        else:
+            await interaction.response.defer(ephemeral=True)
+
+        guild = interaction.guild
+        guild_id = str(guild.id)
+
+        db = await asyncio.to_thread(database.load_data)
+        if not isinstance(db, dict):
+            db = {}
+        db.setdefault("links", {})
+        db.setdefault("booster_roles", {})
+        db.setdefault("boundary_roles", {})
+        guild_links = db["links"].setdefault(guild_id, {})
+
+        existing_role = None
+        for child_id_str, info in guild_links.items():
+            owner_id = info.get("user_id") if isinstance(info, dict) else str(info)
+            if str(owner_id) == str(user.id) and str(child_id_str).isdigit():
+                r = guild.get_role(int(child_id_str))
+                if r:
+                    existing_role = r
+                    break
