@@ -94,22 +94,17 @@ async def patch_role_full(
     if name:
         payload["name"] = name
 
-    if hex1 or hex2:
-        c1 = int(hex1.lstrip("#"), 16) if hex1 else int(hex2.lstrip("#"), 16)
-        if hex1 and hex2:
-            c2 = int(hex2.lstrip("#"), 16)
-            payload["colors"] = {
-                "primary_color": c1,
-                "secondary_color": c2,
-                "tertiary_color": None
-            }
-        else:
-            payload["color"] = c1
-            payload["colors"] = {
-                "primary_color": c1,
-                "secondary_color": None,
-                "tertiary_color": None
-            }
+    if hex1 and hex2:
+        c1 = int(hex1.lstrip("#"), 16)
+        c2 = int(hex2.lstrip("#"), 16)
+        payload["colors"] = {
+            "primary_color": c1,
+            "secondary_color": c2,
+            "tertiary_color": None
+        }
+    elif hex1 or hex2:
+        c1 = int((hex1 or hex2).lstrip("#"), 16)
+        payload["color"] = c1
 
     if icon_bytes:
         b64 = base64.b64encode(icon_bytes).decode("ascii")
@@ -219,6 +214,30 @@ class RoleRequestView(discord.ui.View):
                 )
                 created_new = True
 
+                # 1. Áp dụng màu (đơn/gradient) và icon qua REST API
+                try:
+                    await patch_role_full(
+                        interaction.client,
+                        target_role,
+                        name=self.name_val,
+                        hex1=self.c1,
+                        hex2=self.c2,
+                        icon_bytes=compressed_icon,
+                        icon_mime=icon_mime,
+                        reason=f"Áp dụng cấu hình Role cá nhân hoá bởi {interaction.user}"
+                    )
+                except Exception as e:
+                    # Hoàn tác: xóa role vừa tạo để tránh đẻ rác role mặc định
+                    try:
+                        await target_role.delete(reason="Hoàn tác do lỗi cập nhật màu/icon")
+                    except Exception:
+                        pass
+                    return await interaction.followup.send(
+                        f"❌ Lỗi khi đổi màu/icon (đã tự xóa role vừa tạo): `{e}`",
+                        ephemeral=True
+                    )
+
+                # 2. Xếp vị trí ngay phía trên Role biên giới (không làm fail nếu thiếu quyền vị trí)
                 boundary_id = db.get("boundary_roles", {}).get(guild_id)
                 if boundary_id and str(boundary_id).isdigit():
                     boundary_role = guild.get_role(int(boundary_id))
@@ -227,22 +246,16 @@ class RoleRequestView(discord.ui.View):
                         bot_top = guild.me.top_role.position - 1
                         safe_pos = min(desired_pos, bot_top)
                         if safe_pos > 0:
-                            await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
+                            try:
+                                await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
+                            except discord.HTTPException as e:
+                                print(f"[POSITION WARNING] Không thể xếp vị trí role: {e}")
 
-                await patch_role_full(
-                    interaction.client,
-                    target_role,
-                    name=self.name_val,
-                    hex1=self.c1,
-                    hex2=self.c2,
-                    icon_bytes=compressed_icon,
-                    icon_mime=icon_mime,
-                    reason=f"Áp dụng cấu hình Role cá nhân hoá bởi {interaction.user}"
-                )
-
+                # 3. Lưu liên kết mới vào database
                 guild_links[str(target_role.id)] = {"user_id": str(self.requester_id)}
                 await asyncio.to_thread(database.save_data, db)
 
+                # 4. Cấp ngay cho user nếu họ đang có Role Booster
                 booster_id = db.get("booster_roles", {}).get(guild_id)
                 if booster_id and any(str(r.id) == str(booster_id) for r in target_member.roles):
                     await target_member.add_roles(target_role, reason="Cấp Role Custom mới duyệt")
