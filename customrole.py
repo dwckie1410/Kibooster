@@ -189,16 +189,21 @@ class CustomRole(commands.Cog):
             )
             await ctx.send(embed=embed, ephemeral=True)
 
-    # --- 2. LỆNH HỦY LIÊN KẾT & GỠ ROLE (EPHEMERAL) ---
+    # --- 2. LỆNH HỦY LIÊN KẾT, GỠ & XÓA ROLE (EPHEMERAL) ---
 
-    @commands.hybrid_command(name="kbunlink", description="Hủy liên kết của một Role Custom và gỡ khỏi người dùng.")
-    @app_commands.describe(child_role="Role Custom cần hủy liên kết")
+    @commands.hybrid_command(name="kbunlink", description="Hủy liên kết, gỡ khỏi người dùng và xóa Role Custom.")
+    @app_commands.describe(child_role="Role Custom cần hủy liên kết và xóa")
     @commands.has_permissions(manage_roles=True)
     async def unlink_roles(self, ctx, child_role: discord.Role):
         await ctx.defer(ephemeral=True)
         db = await asyncio.to_thread(database.load_data)
         guild_id = str(ctx.guild.id)
         if guild_id in db.get("links", {}) and str(child_role.id) in db["links"][guild_id]:
+            role_id = child_role.id
+            role_name = child_role.name
+            booster_role_id = str(db.get("booster_roles", {}).get(guild_id, ""))
+            boundary_role_id = str(db.get("boundary_roles", {}).get(guild_id, ""))
+
             members_with_role = list(child_role.members)
             removed_count = 0
 
@@ -210,7 +215,7 @@ class CustomRole(commands.Cog):
                     print(f"[UNLINK ERROR REMOVE] {e}")
 
             def _mutate(d):
-                d.setdefault("links", {}).get(guild_id, {}).pop(str(child_role.id), None)
+                d.setdefault("links", {}).get(guild_id, {}).pop(str(role_id), None)
 
             try:
                 ok, _ = await asyncio.to_thread(database.update_data, _mutate)
@@ -221,19 +226,34 @@ class CustomRole(commands.Cog):
             if not ok:
                 embed = discord.Embed(
                     title="❌ Lỗi Hệ Thống",
-                    description="Đã gỡ role trên Discord nhưng không cập nhật được Database trên Gist!",
+                    description="Đã gỡ role trên Discord nhưng không cập nhật được Database trên Gist! (Chưa xóa role để tránh mất dữ liệu.)",
                     color=discord.Color.red()
                 )
                 return await ctx.send(embed=embed, ephemeral=True)
 
-            description_text = f"Đã gỡ bỏ cài đặt liên kết cho role {child_role.mention}."
+            # Xóa role khỏi server sau khi đã gỡ và cập nhật DB thành công
+            delete_status = ""
+            if child_role.is_default() or child_role.managed or str(role_id) in {booster_role_id, boundary_role_id}:
+                delete_status = f"\n🛡️ *Bỏ qua bước xóa vì **{role_name}** là role hệ thống/Booster/biên giới.*"
+            else:
+                try:
+                    await child_role.delete(reason=f"Xóa Role Custom bằng lệnh kbunlink (bởi {ctx.author})")
+                    delete_status = f"\n🗑️ **Đã xóa vĩnh viễn role `{role_name}` (ID: `{role_id}`) khỏi server.**"
+                except discord.Forbidden:
+                    delete_status = f"\n⚠️ *Đã hủy liên kết nhưng Bot thiếu quyền hoặc role Bot thấp hơn **{role_name}** nên chưa xóa được.*"
+                except discord.HTTPException as e:
+                    print(f"[UNLINK ERROR DELETE] {e}")
+                    delete_status = f"\n⚠️ *Đã hủy liên kết nhưng gặp lỗi khi xóa role **{role_name}**: `{e}`*"
+
+            description_text = f"Đã gỡ bỏ cài đặt liên kết cho role **`{role_name}`**."
             if members_with_role:
                 description_text += f"\n🧹 **Đã gỡ role trực tiếp khỏi {removed_count}/{len(members_with_role)} người dùng đang giữ role này.**"
             else:
                 description_text += "\nℹ️ *Không có người dùng nào đang giữ role này.*"
+            description_text += delete_status
 
             embed = discord.Embed(
-                title="✅ Hủy Liên Kết Thành Công",
+                title="✅ Hủy Liên Kết & Xóa Role Thành Công",
                 description=description_text,
                 color=discord.Color.green()
             )
