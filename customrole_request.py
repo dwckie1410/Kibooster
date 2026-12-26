@@ -99,6 +99,77 @@ async def patch_role_full(
     await role.edit(**kwargs)
 
 
+async def move_role_above_boundary(guild: discord.Guild, target_role: discord.Role, boundary_id) -> str:
+    """
+    Xếp target_role ngay phía trên role biên giới bằng dữ liệu tươi từ Discord API
+    (guild.fetch_roles + guild.edit_role_positions) và trả về dòng trạng thái rõ ràng.
+    """
+    if not boundary_id or not str(boundary_id).isdigit():
+        return "⚠️ Server chưa đặt role biên giới (`/kbbarrier`) nên chưa xếp vị trí."
+
+    try:
+        fresh_roles = await guild.fetch_roles()
+    except discord.HTTPException as e:
+        return f"⚠️ Không tải được danh sách role để xếp vị trí: `{e}`"
+
+    role_map = {r.id: r for r in fresh_roles}
+    boundary_role = role_map.get(int(boundary_id))
+    fresh_target = role_map.get(target_role.id, target_role)
+
+    if not boundary_role:
+        return f"⚠️ Không tìm thấy role biên giới (ID `{boundary_id}`). Hãy đặt lại bằng `/kbbarrier`."
+
+    bot_member = guild.me
+    bot_role_ids = {r.id for r in bot_member.roles}
+    bot_top_pos = max((role_map[rid].position for rid in bot_role_ids if rid in role_map), default=0)
+
+    desired_pos = boundary_role.position + 1
+    max_pos = bot_top_pos - 1
+
+    if max_pos <= boundary_role.position:
+        return (
+            f"⚠️ Không thể xếp trên {boundary_role.mention} (pos `{boundary_role.position}`) vì "
+            f"role cao nhất của Bot đang ở pos `{bot_top_pos}`. Hãy kéo role Bot lên cao hơn ít nhất 2 bậc!"
+        )
+
+    safe_pos = min(desired_pos, max_pos)
+    try:
+        await guild.edit_role_positions(
+            positions={fresh_target: safe_pos},
+            reason="Xếp trên role biên giới"
+        )
+    except discord.Forbidden:
+        return f"⚠️ Bot thiếu quyền **Manage Roles** hoặc không đủ thứ bậc để xếp lên trên {boundary_role.mention}."
+    except discord.HTTPException as e:
+        print(f"[POSITION ERROR] {e}")
+        return f"⚠️ Lỗi khi xếp vị trí role: `{e}`"
+
+    # Kiểm tra lại vị trí thực tế sau khi xếp (trường hợp Discord bị trùng position)
+    try:
+        verify_roles = await guild.fetch_roles()
+        verify_map = {r.id: r for r in verify_roles}
+        v_target = verify_map.get(target_role.id)
+        v_boundary = verify_map.get(boundary_role.id)
+        if v_target and v_boundary:
+            if v_target.position > v_boundary.position:
+                return f"📍 Đã xếp {target_role.mention} (pos `{v_target.position}`) lên trên {boundary_role.mention} (pos `{v_boundary.position}`)."
+            retry_pos = min(v_boundary.position + 1, max_pos)
+            if retry_pos > v_boundary.position:
+                await guild.edit_role_positions(
+                    positions={v_target: retry_pos},
+                    reason="Xếp lại trên role biên giới"
+                )
+                return f"📍 Đã xếp lại {target_role.mention} lên trên {boundary_role.mention} (pos `{retry_pos}`)."
+            return (
+                f"⚠️ Đã gửi yêu cầu nhưng {target_role.mention} (pos `{v_target.position}`) vẫn chưa cao hơn "
+                f"{boundary_role.mention} (pos `{v_boundary.position}`)."
+            )
+    except discord.HTTPException:
+        pass
+
+    return f"📍 Đã yêu cầu xếp {target_role.mention} lên pos `{safe_pos}` (trên {boundary_role.mention})."
+
+
 def parse_request_embed(message: discord.Message):
     """Đọc lại tên, mã màu và URL icon trực tiếp từ Embed yêu cầu (hoạt động cả sau khi bot restart)."""
     name_val, c1, c2, icon_url = None, None, None, None
@@ -254,19 +325,9 @@ class KbApproveButton(
                         ephemeral=True
                     )
 
-                # 2. Xếp vị trí ngay phía trên Role biên giới (không làm fail nếu thiếu quyền vị trí)
+                # 2. Xếp vị trí ngay phía trên Role biên giới (dùng dữ liệu tươi + báo rõ kết quả)
                 boundary_id = db.get("boundary_roles", {}).get(guild_id)
-                if boundary_id and str(boundary_id).isdigit():
-                    boundary_role = guild.get_role(int(boundary_id))
-                    if boundary_role:
-                        desired_pos = boundary_role.position + 1
-                        bot_top = guild.me.top_role.position - 1
-                        safe_pos = min(desired_pos, bot_top)
-                        if safe_pos > 0:
-                            try:
-                                await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
-                            except discord.HTTPException as e:
-                                print(f"[POSITION WARNING] Không thể xếp vị trí role: {e}")
+                pos_note = await move_role_above_boundary(guild, target_role, boundary_id)
 
                 # 3. Lưu liên kết mới vào database (atomic, không ghi đè Cog khác)
                 def _mutate(d):
@@ -289,9 +350,9 @@ class KbApproveButton(
                 booster_id = fresh_db.get("booster_roles", {}).get(guild_id)
                 if booster_id and any(str(r.id) == str(booster_id) for r in target_member.roles):
                     await target_member.add_roles(target_role, reason="Cấp Role Custom mới duyệt")
-                    action_note = f"Đã tạo mới, liên kết & cấp {target_role.mention} cho {target_member.mention}."
+                    action_note = f"Đã tạo mới, liên kết & cấp {target_role.mention} cho {target_member.mention}.\n{pos_note}"
                 else:
-                    action_note = f"Đã tạo mới & liên kết {target_role.mention} (sẽ tự cấp khi {target_member.mention} có Role Booster)."
+                    action_note = f"Đã tạo mới & liên kết {target_role.mention} (sẽ tự cấp khi {target_member.mention} có Role Booster).\n{pos_note}"
 
         except discord.Forbidden:
             return await interaction.followup.send(
@@ -635,17 +696,7 @@ class CustomRoleRequestCog(commands.Cog):
                     )
 
                 boundary_id = db.get("boundary_roles", {}).get(guild_id)
-                if boundary_id and str(boundary_id).isdigit():
-                    boundary_role = guild.get_role(int(boundary_id))
-                    if boundary_role:
-                        desired_pos = boundary_role.position + 1
-                        bot_top = guild.me.top_role.position - 1
-                        safe_pos = min(desired_pos, bot_top)
-                        if safe_pos > 0:
-                            try:
-                                await target_role.edit(position=safe_pos, reason="Xếp trên role biên giới")
-                            except discord.HTTPException as e:
-                                print(f"[POSITION WARNING] Không thể xếp vị trí role: {e}")
+                pos_note = await move_role_above_boundary(guild, target_role, boundary_id)
 
                 def _mutate(d):
                     d.setdefault("links", {}).setdefault(guild_id, {})[str(target_role.id)] = {
@@ -667,11 +718,11 @@ class CustomRoleRequestCog(commands.Cog):
                 if booster_id and any(str(r.id) == str(booster_id) for r in user.roles):
                     await user.add_roles(target_role, reason="Cấp Role Custom qua /kbedit")
                     return await interaction.followup.send(
-                        f"✨ Đã tạo mới, liên kết & cấp {target_role.mention} cho {user.mention}!",
+                        f"✨ Đã tạo mới, liên kết & cấp {target_role.mention} cho {user.mention}!\n{pos_note}",
                         ephemeral=True
                     )
                 return await interaction.followup.send(
-                    f"✨ Đã tạo mới & liên kết {target_role.mention} cho {user.mention} (sẽ tự cấp khi họ có Role Booster).",
+                    f"✨ Đã tạo mới & liên kết {target_role.mention} cho {user.mention} (sẽ tự cấp khi họ có Role Booster).\n{pos_note}",
                     ephemeral=True
                 )
 
