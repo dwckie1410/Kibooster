@@ -8,57 +8,48 @@ import database
 class CustomRole(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db = database.load_data()
-        self._ensure_db_structure()
+        database.load_data(use_cache=True)
         self.auto_check_loop.start()
 
     def cog_unload(self):
         self.auto_check_loop.cancel()
 
-    def _ensure_db_structure(self):
-        """Đảm bảo các key cơ bản luôn tồn tại trong Database."""
-        if not isinstance(self.db, dict):
-            self.db = {}
-        if "links" not in self.db:
-            self.db["links"] = {}
-        if "booster_roles" not in self.db:
-            self.db["booster_roles"] = {}
-
     # --- ⚠️ TỰ ĐỘNG XỬ LÝ & BÁO LỖI LỆNH ---
 
     @commands.Cog.listener()
     async def on_command_error(self, ctx, error):
-        """Bắt lỗi khi sử dụng lệnh để phản hồi Embed ẩn thay vì im lặng."""
+        """Bắt lỗi khi sử dụng lệnh để phản hồi Embed thay vì im lặng."""
+        send_kwargs = {"ephemeral": True} if ctx.interaction is not None else {}
         if isinstance(error, commands.MissingPermissions):
             embed = discord.Embed(
                 title="❌ Thiếu Quyền Hạn",
                 description="Bạn cần có quyền **Manage Roles** để thực hiện lệnh này!",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed, ephemeral=True)
+            await ctx.send(embed=embed, **send_kwargs)
         elif isinstance(error, commands.BadArgument):
             embed = discord.Embed(
                 title="❌ Tham Số Không Hợp Lệ",
                 description="Vui lòng kiểm tra lại ID/Mention của Role hoặc User!",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed, ephemeral=True)
+            await ctx.send(embed=embed, **send_kwargs)
         elif isinstance(error, commands.MissingRequiredArgument):
             embed = discord.Embed(
                 title="❌ Thiếu Tham Số",
                 description=f"Vui lòng nhập đầy đủ các tham số cho lệnh `{ctx.command.name}`!",
                 color=discord.Color.red()
             )
-            await ctx.send(embed=embed, ephemeral=True)
+            await ctx.send(embed=embed, **send_kwargs)
 
     # --- 🔄 VÒNG LẶP KIỂM TRA & ĐỒNG BỘ TỰ ĐỘNG (NGẦM) ---
 
     @tasks.loop(minutes=1)
     async def auto_check_loop(self):
         """Vòng lặp ngầm chạy 1 phút/lần để quét và đồng bộ Role Custom toàn hệ thống."""
-        self.db = await asyncio.to_thread(database.load_data)
-        links_db = self.db.get("links", {})
-        booster_db = self.db.get("booster_roles", {})
+        db = await asyncio.to_thread(database.load_data)
+        links_db = db.get("links", {})
+        booster_db = db.get("booster_roles", {})
 
         if not links_db:
             return
@@ -122,10 +113,10 @@ class CustomRole(commands.Cog):
     @app_commands.describe(child_role="Role Custom cần cấp", member="Thành viên sở hữu role")
     @commands.has_permissions(manage_roles=True)
     async def link_roles(self, ctx, child_role: discord.Role, member: discord.Member):
-        self.db = await asyncio.to_thread(database.load_data)
-        self._ensure_db_structure()
+        await ctx.defer(ephemeral=True)
+        db = await asyncio.to_thread(database.load_data)
         guild_id = str(ctx.guild.id)
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
+        booster_role_id = db.get("booster_roles", {}).get(guild_id)
 
         if not booster_role_id:
             embed = discord.Embed(
@@ -135,7 +126,7 @@ class CustomRole(commands.Cog):
             )
             return await ctx.send(embed=embed, ephemeral=True)
 
-        existing_link = self.db.get("links", {}).get(guild_id, {}).get(str(child_role.id))
+        existing_link = db.get("links", {}).get(guild_id, {}).get(str(child_role.id))
         if existing_link:
             existing_user_id = existing_link.get("user_id") if isinstance(existing_link, dict) else str(existing_link)
             existing_member = ctx.guild.get_member(int(existing_user_id)) if existing_user_id.isdigit() else None
@@ -152,15 +143,13 @@ class CustomRole(commands.Cog):
             )
             return await ctx.send(embed=embed, ephemeral=True)
 
-        if guild_id not in self.db["links"]:
-            self.db["links"][guild_id] = {}
-
-        self.db["links"][guild_id][str(child_role.id)] = {
-            "user_id": str(member.id)
-        }
+        def _mutate(d):
+            d.setdefault("links", {}).setdefault(guild_id, {})[str(child_role.id)] = {
+                "user_id": str(member.id)
+            }
 
         try:
-            success = await asyncio.to_thread(database.save_data, self.db)
+            success, _ = await asyncio.to_thread(database.update_data, _mutate)
         except Exception as e:
             print(f"[SAVE ERROR] {e}")
             success = False
@@ -171,7 +160,7 @@ class CustomRole(commands.Cog):
 
             user_role_ids = {str(r.id) for r in member.roles}
 
-            if booster_role_id in user_role_ids:
+            if str(booster_role_id) in user_role_ids:
                 try:
                     await member.add_roles(child_role, reason="Cấp Role Custom khi thực hiện lệnh kblink")
                     status_text = "✅ **Đã thêm role trực tiếp cho người dùng thành công!**"
@@ -206,10 +195,10 @@ class CustomRole(commands.Cog):
     @app_commands.describe(child_role="Role Custom cần hủy liên kết")
     @commands.has_permissions(manage_roles=True)
     async def unlink_roles(self, ctx, child_role: discord.Role):
-        self.db = await asyncio.to_thread(database.load_data)
-        self._ensure_db_structure()
+        await ctx.defer(ephemeral=True)
+        db = await asyncio.to_thread(database.load_data)
         guild_id = str(ctx.guild.id)
-        if guild_id in self.db["links"] and str(child_role.id) in self.db["links"][guild_id]:
+        if guild_id in db.get("links", {}) and str(child_role.id) in db["links"][guild_id]:
             members_with_role = list(child_role.members)
             removed_count = 0
 
@@ -220,12 +209,22 @@ class CustomRole(commands.Cog):
                 except Exception as e:
                     print(f"[UNLINK ERROR REMOVE] {e}")
 
-            del self.db["links"][guild_id][str(child_role.id)]
+            def _mutate(d):
+                d.setdefault("links", {}).get(guild_id, {}).pop(str(child_role.id), None)
 
             try:
-                await asyncio.to_thread(database.save_data, self.db)
+                ok, _ = await asyncio.to_thread(database.update_data, _mutate)
             except Exception as e:
                 print(f"[SAVE ERROR] {e}")
+                ok = False
+
+            if not ok:
+                embed = discord.Embed(
+                    title="❌ Lỗi Hệ Thống",
+                    description="Đã gỡ role trên Discord nhưng không cập nhật được Database trên Gist!",
+                    color=discord.Color.red()
+                )
+                return await ctx.send(embed=embed, ephemeral=True)
 
             description_text = f"Đã gỡ bỏ cài đặt liên kết cho role {child_role.mention}."
             if members_with_role:
@@ -253,11 +252,11 @@ class CustomRole(commands.Cog):
     @app_commands.describe(member="Thành viên cần khôi phục (để trống nếu muốn quét toàn server)")
     @commands.has_permissions(manage_roles=True)
     async def restore_roles(self, ctx, member: discord.Member = None):
-        self.db = await asyncio.to_thread(database.load_data)
-        self._ensure_db_structure()
+        await ctx.defer(ephemeral=True)
+        db = await asyncio.to_thread(database.load_data)
         guild_id = str(ctx.guild.id)
-        guild_links = self.db["links"].get(guild_id, {})
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
+        guild_links = db.get("links", {}).get(guild_id, {})
+        booster_role_id = db.get("booster_roles", {}).get(guild_id)
 
         if not booster_role_id or not guild_links:
             embed = discord.Embed(
@@ -275,7 +274,7 @@ class CustomRole(commands.Cog):
             user_role_ids = {str(r.id) for r in target.roles}
             to_add = []
 
-            if booster_role_id in user_role_ids:
+            if str(booster_role_id) in user_role_ids:
                 for child_id_str, info in guild_links.items():
                     owner_user_id = info.get("user_id") if isinstance(info, dict) else str(info)
 
@@ -303,18 +302,16 @@ class CustomRole(commands.Cog):
     @commands.hybrid_command(name="kbclear", description="Xóa toàn bộ dữ liệu cài đặt Role của server này.")
     @commands.has_permissions(administrator=True)
     async def clear_all_data(self, ctx):
-        self.db = await asyncio.to_thread(database.load_data)
-        self._ensure_db_structure()
+        await ctx.defer(ephemeral=True)
         guild_id = str(ctx.guild.id)
 
-        if guild_id in self.db.get("booster_roles", {}):
-            del self.db["booster_roles"][guild_id]
-
-        if guild_id in self.db.get("links", {}):
-            del self.db["links"][guild_id]
+        def _mutate(d):
+            d.setdefault("booster_roles", {}).pop(guild_id, None)
+            d.setdefault("links", {}).pop(guild_id, None)
+            d.setdefault("boundary_roles", {}).pop(guild_id, None)
 
         try:
-            success = await asyncio.to_thread(database.save_data, self.db)
+            success, _ = await asyncio.to_thread(database.update_data, _mutate)
         except Exception as e:
             print(f"[SAVE ERROR] {e}")
             success = False
@@ -322,7 +319,7 @@ class CustomRole(commands.Cog):
         if success:
             embed = discord.Embed(
                 title="🧹 Dọn Dẹp Dữ Liệu",
-                description="Đã xóa sạch toàn bộ dữ liệu cài đặt role của server này trên Database!",
+                description="Đã xóa sạch dữ liệu cài đặt Role (Booster, Liên kết, Role biên giới) của server này trên Database!",
                 color=discord.Color.green()
             )
         else:
@@ -343,13 +340,15 @@ class CustomRole(commands.Cog):
         if before_role_ids == after_role_ids:
             return
 
+        db = database.get_cached_data()
         guild_id = str(after.guild.id)
-        guild_links = self.db.get("links", {}).get(guild_id, {})
-        booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
+        guild_links = db.get("links", {}).get(guild_id, {})
+        booster_role_id = db.get("booster_roles", {}).get(guild_id)
 
         if not guild_links or not booster_role_id:
             return
 
+        booster_role_id = str(booster_role_id)
         roles_to_remove = []
         roles_to_add = []
         user_id = str(after.id)

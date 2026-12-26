@@ -68,17 +68,7 @@ class RoleListView(discord.ui.View):
 class RoleViewsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db = database.load_data()
-        self._ensure_db_structure()
-
-    def _ensure_db_structure(self):
-        """Đảm bảo các key cơ bản luôn tồn tại trong Database."""
-        if not isinstance(self.db, dict):
-            self.db = {}
-        if "links" not in self.db:
-            self.db["links"] = {}
-        if "booster_roles" not in self.db:
-            self.db["booster_roles"] = {}
+        database.load_data(use_cache=True)
 
     # --- 1. LỆNH CẤU HÌNH ROLE BOOSTER DÙNG CHUNG (CÔNG KHAI) ---
 
@@ -86,13 +76,14 @@ class RoleViewsCog(commands.Cog):
     @app_commands.describe(booster_role="Role Booster chung của Server")
     @commands.has_permissions(manage_roles=True)
     async def set_booster_role(self, ctx, booster_role: discord.Role):
-        self.db = await asyncio.to_thread(database.load_data)
-        self._ensure_db_structure()
+        await ctx.defer()
         guild_id = str(ctx.guild.id)
-        self.db["booster_roles"][guild_id] = str(booster_role.id)
+
+        def _mutate(db):
+            db.setdefault("booster_roles", {})[guild_id] = str(booster_role.id)
 
         try:
-            success = await asyncio.to_thread(database.save_data, self.db)
+            success, _ = await asyncio.to_thread(database.update_data, _mutate)
         except Exception as e:
             print(f"[SAVE ERROR] {e}")
             success = False
@@ -119,12 +110,12 @@ class RoleViewsCog(commands.Cog):
 
     @commands.hybrid_command(name="kblist", description="Xem danh sách Role Booster chung và các Role Custom.")
     async def list_links(self, ctx):
+        await ctx.defer(ephemeral=True)
         try:
-            self.db = await asyncio.to_thread(database.load_data)
-            self._ensure_db_structure()
+            db = await asyncio.to_thread(database.load_data)
             guild_id = str(ctx.guild.id)
-            links = self.db.get("links", {}).get(guild_id, {})
-            booster_role_id = self.db.get("booster_roles", {}).get(guild_id)
+            links = db.get("links", {}).get(guild_id, {})
+            booster_role_id = db.get("booster_roles", {}).get(guild_id)
 
             booster_role = None
             if booster_role_id and str(booster_role_id).isdigit():

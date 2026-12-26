@@ -8,15 +8,8 @@ import database
 class StickyAdminCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db = database.load_data()
-        self._ensure_db()
+        database.load_data(use_cache=True)
         self.pending_channels = set()  # Chống spam xóa/gửi liên tục
-
-    def _ensure_db(self):
-        if not isinstance(self.db, dict):
-            self.db = {}
-        if "sticky_plain" not in self.db:
-            self.db["sticky_plain"] = {}
 
     async def _delete_old_sticky(self, channel: discord.TextChannel, old_msg_id: str):
         """Xóa tin nhắn sticky cũ nếu còn tồn tại."""
@@ -67,17 +60,24 @@ class StickyAdminCog(commands.Cog):
             parts.extend(fallback_atts)
         return "\n".join(parts).strip()
 
-    async def _send_sticky(self, channel: discord.TextChannel, data: dict):
+    async def _send_sticky(self, channel: discord.TextChannel, data: dict) -> bool:
         """Xóa sticky cũ và gửi lại tin nhắn văn bản thường kèm GIF/ảnh tươi mới."""
         await self._delete_old_sticky(channel, data.get("last_message_id"))
 
-        final_text = await self._get_fresh_content(channel.guild, data)
+        updated = dict(data)
+        final_text = await self._get_fresh_content(channel.guild, updated)
         if not final_text:
-            return
+            return False
 
         new_msg = await channel.send(content=final_text)
-        data["last_message_id"] = str(new_msg.id)
-        await asyncio.to_thread(database.save_data, self.db)
+        updated["last_message_id"] = str(new_msg.id)
+        ch_key = str(channel.id)
+
+        def _mutate(db):
+            db.setdefault("sticky_plain", {})[ch_key] = updated
+
+        ok, _ = await asyncio.to_thread(database.update_data, _mutate)
+        return ok
 
     # --- LỆNH /kbsticky (CHỈ ADMIN) ---
 
@@ -110,7 +110,6 @@ class StickyAdminCog(commands.Cog):
             )
 
         await interaction.response.defer(ephemeral=True)
-        self._ensure_db()
 
         if not channel_id.strip().isdigit():
             return await interaction.followup.send(
@@ -127,19 +126,29 @@ class StickyAdminCog(commands.Cog):
 
         ch_key = str(target_channel.id)
         act = action.value
+        db = await asyncio.to_thread(database.load_data)
+        sticky_map = db.get("sticky_plain", {})
 
         # --- TRƯỜNG HỢP 1: REMOVE ---
         if act == "remove":
-            if ch_key not in self.db["sticky_plain"]:
+            if ch_key not in sticky_map:
                 return await interaction.followup.send(
                     f"⚠️ Kênh {target_channel.mention} hiện không có sticky msg nào!",
                     ephemeral=True
                 )
 
-            old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
+            old_id = sticky_map[ch_key].get("last_message_id")
             await self._delete_old_sticky(target_channel, old_id)
-            del self.db["sticky_plain"][ch_key]
-            await asyncio.to_thread(database.save_data, self.db)
+
+            def _remove(d):
+                d.setdefault("sticky_plain", {}).pop(ch_key, None)
+
+            ok, _ = await asyncio.to_thread(database.update_data, _remove)
+            if not ok:
+                return await interaction.followup.send(
+                    "❌ Lỗi khi cập nhật Database (không xóa được trên Gist)!",
+                    ephemeral=True
+                )
 
             return await interaction.followup.send(
                 f"🧹 Đã xóa sticky msg khỏi kênh {target_channel.mention}!",
@@ -190,14 +199,18 @@ class StickyAdminCog(commands.Cog):
         }
 
         if act == "add":
-            if ch_key in self.db["sticky_plain"]:
+            if ch_key in sticky_map:
                 return await interaction.followup.send(
                     f"⚠️ Kênh {target_channel.mention} đã có sticky msg rồi! Hãy dùng **`replace`** để thay thế hoặc **`remove`** để xóa trước.",
                     ephemeral=True
                 )
 
-            self.db["sticky_plain"][ch_key] = new_data
-            await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
+            ok = await self._send_sticky(target_channel, new_data)
+            if not ok:
+                return await interaction.followup.send(
+                    "❌ Đã gửi tin nhưng gặp lỗi khi lưu vào Database!",
+                    ephemeral=True
+                )
             return await interaction.followup.send(
                 f"✅ Đã **thêm** sticky msg ngay vào kênh {target_channel.mention}!\n"
                 f"📌 *Lưu ý: Giữ nguyên tin nhắn mẫu gốc để bot luôn lấy được link GIF/ảnh mới nhất.*",
@@ -205,12 +218,16 @@ class StickyAdminCog(commands.Cog):
             )
 
         elif act == "replace":
-            if ch_key in self.db["sticky_plain"]:
-                old_id = self.db["sticky_plain"][ch_key].get("last_message_id")
+            if ch_key in sticky_map:
+                old_id = sticky_map[ch_key].get("last_message_id")
                 await self._delete_old_sticky(target_channel, old_id)
 
-            self.db["sticky_plain"][ch_key] = new_data
-            await self._send_sticky(target_channel, self.db["sticky_plain"][ch_key])
+            ok = await self._send_sticky(target_channel, new_data)
+            if not ok:
+                return await interaction.followup.send(
+                    "❌ Đã gửi tin nhưng gặp lỗi khi lưu vào Database!",
+                    ephemeral=True
+                )
             return await interaction.followup.send(
                 f"🔄 Đã **thay thế** sticky msg mới cho kênh {target_channel.mention}!\n"
                 f"📌 *Lưu ý: Giữ nguyên tin nhắn mẫu gốc để bot luôn lấy được link GIF/ảnh mới nhất.*",
@@ -225,7 +242,7 @@ class StickyAdminCog(commands.Cog):
             return
 
         ch_key = str(message.channel.id)
-        if ch_key not in self.db.get("sticky_plain", {}):
+        if ch_key not in database.get_cached_data().get("sticky_plain", {}):
             return
 
         if ch_key in self.pending_channels:
@@ -234,7 +251,7 @@ class StickyAdminCog(commands.Cog):
         self.pending_channels.add(ch_key)
         try:
             await asyncio.sleep(3)
-            data = self.db.get("sticky_plain", {}).get(ch_key)
+            data = database.get_cached_data().get("sticky_plain", {}).get(ch_key)
             if data:
                 await self._send_sticky(message.channel, data)
         finally:

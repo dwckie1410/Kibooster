@@ -40,6 +40,18 @@ async def setup_hook():
     except Exception as e:
         print(f"⚠️ Lỗi khi đồng bộ Slash Command: {e}")
 
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: discord.app_commands.AppCommandError):
+    print(f"[SLASH ERROR] {interaction.command}: {type(error).__name__}: {error}")
+    msg = f"❌ Đã xảy ra lỗi khi chạy lệnh: `{type(error).__name__}: {str(error)[:300]}`"
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
 @bot.event
 async def on_ready():
     print("------------------------------------------")
